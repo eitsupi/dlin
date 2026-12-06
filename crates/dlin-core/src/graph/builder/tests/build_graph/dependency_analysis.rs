@@ -981,3 +981,196 @@ fn local_packages_installed_as_copies_are_resolved() {
         "incomplete_inventory"
     );
 }
+
+#[test]
+fn package_macros_resolve_root_calls_and_ordered_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "packages.yml",
+        r#"packages: [{package: org/pkg}, {package: org/incomplete}]"#,
+    );
+    write("dbt_packages/pkg/dbt_project.yml", r#"name: pkg"#);
+    write(
+        "dbt_packages/incomplete/dbt_project.yml",
+        r#"name: incomplete"#,
+    );
+    write(
+        "dbt_packages/incomplete/macros/broken.sql",
+        r#"{% macro broken( %}"#,
+    );
+    write("models/root_input.sql", r#"select 1"#);
+    write("models/package_input.sql", r#"select 1"#);
+    write("models/wrong.sql", r#"select 1"#);
+    write(
+        "models/sources.yml",
+        r#"
+version: 2
+sources:
+  - name: raw
+    tables: [{name: events}]
+"#,
+    );
+    write(
+        "macros/read.sql",
+        r#"
+{% macro read() %}{{ ref('wrong') }}{% endmacro %}
+{% macro fallback() %}{{ source('raw', 'events') }}{% endmacro %}
+{% macro default__pick() %}{{ ref('root_input') }}{% endmacro %}
+{% macro default__unstable() %}{{ ref('wrong') }}{% endmacro %}
+{% macro postgres__unstable() %}{{ ref('wrong') }}{% endmacro %}
+"#,
+    );
+    write(
+        "dbt_packages/pkg/macros/read.sql",
+        r#"
+{% macro local() %}{{ read() }} {{ fallback() }}{% endmacro %}
+{% macro read() %}{{ ref('package_input') }}{% endmacro %}
+{% macro get_pick() %}{{ return(adapter.dispatch('pick', 'pkg')) }}{% endmacro %}
+{% macro default__pick() %}{{ ref('package_input') }}{% endmacro %}
+{% macro duckdb__pick() %}{{ ref('wrong') }}{% endmacro %}
+{% macro default__ordered() %}{{ ref('package_input') }}{% endmacro %}
+{% macro internal() %}{{ type_string() }}{% endmacro %}
+"#,
+    );
+    write("models/local.sql", r#"{{ pkg.local() }}"#);
+    write(
+        "models/picked.sql",
+        r#"
+{{ adapter.dispatch('pick', 'pkg')() }}
+{% set pick = pkg.get_pick() %}
+{{ pick() }}
+"#,
+    );
+    write(
+        "models/ordered.sql",
+        r#"{{ adapter.dispatch('ordered', 'pkg')() }}"#,
+    );
+    write(
+        "models/unstable.sql",
+        r#"{{ adapter.dispatch('unstable', 'pkg')() }}"#,
+    );
+    write(
+        "models/internal.sql",
+        r#"{{ pkg.internal() }} {{ adapter.dispatch('type_string', 'dbt')() }}"#,
+    );
+
+    for (config, picked, ordered) in [
+        ("", Some("model.root_input"), Some("model.package_input")),
+        (
+            r#"
+dispatch:
+  - macro_namespace: unrelated
+    search_order: []
+"#,
+            Some("model.root_input"),
+            Some("model.package_input"),
+        ),
+        (
+            r#"
+dispatch:
+  - macro_namespace: pkg
+    search_order: [pkg, root_project]
+"#,
+            None,
+            Some("model.package_input"),
+        ),
+        (
+            r#"
+dispatch:
+  - macro_namespace: pkg
+    search_order: []
+"#,
+            None,
+            None,
+        ),
+        (
+            r#"
+dispatch:
+  - macro_namespace: pkg
+    search_order: [incomplete, root_project, pkg]
+"#,
+            None,
+            None,
+        ),
+        (
+            r#"
+dispatch:
+  - macro_namespace: pkg
+    search_order: [dbt, root_project, pkg]
+"#,
+            None,
+            None,
+        ),
+        (
+            r#"
+dispatch:
+  - macro_namespace: pkg
+    search_order: [root_project, pkg, incomplete]
+"#,
+            Some("model.root_input"),
+            Some("model.package_input"),
+        ),
+    ] {
+        write("dbt_project.yml", &format!("name: root_project\n{config}"));
+        let project = DbtProject::load(root).unwrap();
+        let files = discover_files(&project.resolve_paths(root)).unwrap();
+        let report = build_graph_report_with_macro_resolution(
+            root,
+            &files,
+            &project.vars,
+            &project.macro_resolution(root),
+        )
+        .unwrap();
+        let graph = report.graph();
+        assert!(
+            analysis(graph, "model.internal")["unresolved"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason["type"] == "unsupported_dispatch"
+                    && reason["namespace"] == "dbt")
+        );
+        for (consumer, expected, reason) in [
+            // Unqualified calls are looked up from the rendered node, so the
+            // package's local() reaches the root project's read().
+            ("model.local", Some("model.wrong"), ""),
+            ("model.picked", picked, "unsupported_dispatch"),
+            ("model.ordered", ordered, "unsupported_dispatch"),
+            ("model.unstable", None, "unsupported_dispatch"),
+            ("model.internal", None, "unresolved_call"),
+        ] {
+            for input in ["model.root_input", "model.package_input", "model.wrong"] {
+                assert_eq!(
+                    has_edge(graph, input, consumer),
+                    Some(input) == expected,
+                    "{consumer} <- {input}, {config}"
+                );
+            }
+            let result = analysis(graph, consumer);
+            if expected.is_some() {
+                assert_eq!(result, complete(), "{consumer}, {config}");
+            } else {
+                assert_eq!(result["status"], "partial");
+                assert!(
+                    result["unresolved"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["type"] == reason),
+                    "{consumer}: {result}, {config}"
+                );
+            }
+        }
+        assert!(has_edge(graph, "source.raw.events", "model.local"));
+        assert_eq!(
+            graph.edge_count(),
+            2 + usize::from(picked.is_some()) + usize::from(ordered.is_some())
+        );
+    }
+}

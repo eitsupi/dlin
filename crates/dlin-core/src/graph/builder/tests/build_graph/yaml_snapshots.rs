@@ -612,6 +612,14 @@ dispatch:
             r#"
 dispatch:
   - macro_namespace: root_project
+    search_order: [root_project]
+"#,
+            true,
+        ),
+        (
+            r#"
+dispatch:
+  - macro_namespace: root_project
     search_order: [other, root_project]
 "#,
             false,

@@ -190,7 +190,7 @@ pub enum DependencyReason<L> {
     CyclicVarTemplate {
         at: L,
     },
-    /// An `adapter.dispatch()` call, which the analysis does not resolve.
+    /// An `adapter.dispatch()` call whose implementation could not be determined.
     UnsupportedDispatch {
         name: Option<String>,
         namespace: Option<String>,

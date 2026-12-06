@@ -57,13 +57,16 @@ impl MacroLibrary {
                     super::eval::collect_set_literals(&template.body, &mut library.set_literals);
                     for stmt in template.body {
                         if let Stmt::Macro(def) = stmt {
-                            if let Some((prefix, name)) = def.name.split_once("__")
-                                && !prefix.is_empty()
-                                && prefix != "default"
-                            {
-                                // An unfamiliar prefix could be an adapter. Treat even ordinary
-                                // macro names in this form as possible competitors.
-                                library.adapter_overrides.insert(Arc::from(name));
+                            for (index, delimiter) in def.name.as_bytes().windows(2).enumerate() {
+                                if delimiter == b"__"
+                                    && index != 0
+                                    && &def.name[..index] != "default"
+                                {
+                                    // Any adapter prefix is possible without an adapter input.
+                                    library
+                                        .adapter_overrides
+                                        .insert(Arc::from(&def.name[index + 2..]));
+                                }
                             }
                             match library.macros.entry(def.name.clone()) {
                                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -144,23 +147,63 @@ impl MacroLibrary {
     }
 
     pub(super) fn dispatch(&self, name: &str, namespace: &str) -> Option<AValue> {
-        // A named search of the root package is closed. No internal or
-        // installed package can supply an earlier implementation in it.
-        if !self.is_root(namespace)
-            || self.inventory_incomplete
-            || self
-                .resolution
-                .as_ref()?
-                .dispatch_overrides
-                .affects(namespace)
-            || self.adapter_overrides.contains(name)
-            || name.is_empty()
-            || name.contains('.')
-        {
+        if name.is_empty() || name.contains('.') {
             return None;
         }
-        self.namespace_member(namespace, &format!("default__{name}"))
-            .ok()
+        let resolution = self.resolution.as_ref()?;
+        let order = resolution.dispatch_overrides.order(namespace).ok()?;
+        let root = resolution.root_namespace.as_str();
+        let defaults = [root, namespace];
+        let fallback = if order.is_some() {
+            &defaults[..0]
+        } else if self.is_root(namespace) {
+            &defaults[..1]
+        } else if namespace != "dbt"
+            && matches!(
+                self.packages.get(namespace),
+                Some(PackageLibrary::Installed(_))
+            )
+        {
+            &defaults[..]
+        } else {
+            return None;
+        };
+        let default_name = format!("default__{name}");
+        let search_order = order
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(fallback.iter().copied());
+        for package in search_order {
+            let library = if self.is_root(package) {
+                self
+            } else if package != "dbt"
+                && let Some(PackageLibrary::Installed(library)) = self.packages.get(package)
+            {
+                library.as_ref()
+            } else {
+                return None;
+            };
+            if library.adapter_overrides.contains(name) {
+                return None;
+            }
+            if let Some(callee) = library.proven_macro(&default_name).ok()? {
+                return Some(callee);
+            }
+        }
+        None
+    }
+
+    fn proven_macro(&self, name: &str) -> Result<Option<AValue>, ()> {
+        if self.inventory_incomplete || self.duplicates.contains(name) {
+            return Err(());
+        }
+        Ok(self.get(name).map(|def| {
+            AValue::Macro(MacroRef {
+                def: def.clone(),
+                closure: Closure::Project,
+            })
+        }))
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<MacroDef>> {
