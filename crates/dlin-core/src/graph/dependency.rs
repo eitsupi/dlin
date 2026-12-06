@@ -182,9 +182,14 @@ pub enum DependencyReason<L> {
         at: L,
     },
     /// A `var()` without a value or default.
-    UnresolvedVar { name: Option<String>, at: L },
+    UnresolvedVar {
+        name: Option<String>,
+        at: L,
+    },
     /// A configured variable was read while its template was being rendered.
-    CyclicVarTemplate { at: L },
+    CyclicVarTemplate {
+        at: L,
+    },
     /// An `adapter.dispatch()` call, which the analysis does not resolve.
     UnsupportedDispatch {
         name: Option<String>,
@@ -200,17 +205,39 @@ pub enum DependencyReason<L> {
         macro_name: String,
         at: L,
     },
+    PackageNotInstalled {
+        namespace: String,
+        at: L,
+    },
+    PackageMacroUnavailable {
+        namespace: String,
+        macro_name: String,
+        cause: PackageMacroFailure,
+        at: L,
+    },
     /// A call whose callee could not be identified, either a method whose
     /// receiver is unknown or a direct call to an unknown function.
-    UnresolvedCall { callee: Option<String>, at: L },
+    UnresolvedCall {
+        callee: Option<String>,
+        at: L,
+    },
     /// A Jinja construct, operator or filter whose meaning the analysis does
     /// not model.
-    UnsupportedJinjaConstruct { construct: String, at: L },
+    UnsupportedJinjaConstruct {
+        construct: String,
+        at: L,
+    },
     /// A `ref()` or `source()` call whose arguments are malformed.
-    InvalidDependencyCall { function: DependencyFunction, at: L },
+    InvalidDependencyCall {
+        function: DependencyFunction,
+        at: L,
+    },
     /// The analysis stopped at a bound. Raised even when a root cause is
     /// known, because the unexplored part may hold other causes.
-    AnalysisLimitReached { limit: AnalysisLimit, at: L },
+    AnalysisLimitReached {
+        limit: AnalysisLimit,
+        at: L,
+    },
     /// A value only known when dbt runs selected or built a dependency.
     RuntimeValueUnknown {
         source: RuntimeValueSource,
@@ -220,7 +247,9 @@ pub enum DependencyReason<L> {
         at: L,
     },
     /// Rendering the Jinja template failed.
-    JinjaRenderFailed { at: L },
+    JinjaRenderFailed {
+        at: L,
+    },
     /// The macros a call can reach could not be determined.
     MacroReachabilityUnknown {
         #[serde(rename = "macro")]
@@ -228,9 +257,15 @@ pub enum DependencyReason<L> {
         at: L,
     },
     /// An exposure `depends_on` entry that is not a supported expression.
-    UnsupportedDependencyExpression { function: Option<String>, at: L },
+    UnsupportedDependencyExpression {
+        function: Option<String>,
+        at: L,
+    },
     /// An exposure `depends_on` entry whose target does not exist.
-    DependencyTargetMissing { name: String, at: L },
+    DependencyTargetMissing {
+        name: String,
+        at: L,
+    },
     /// A `ref()` naming a package, which the analysis does not resolve.
     UnsupportedRefPackage {
         package: String,
@@ -254,7 +289,19 @@ pub enum DependencyReason<L> {
         at: L,
     },
     /// The node's dependencies are not assessed at all.
-    NotAssessed { scope: NotAssessedScope },
+    NotAssessed {
+        scope: NotAssessedScope,
+    },
+}
+
+/// Why a known package macro could not be resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageMacroFailure {
+    MissingMacro,
+    IncompleteInventory,
+    AmbiguousPackage,
+    AmbiguousMacro,
 }
 
 /// The type of a [`DependencyReason`], which is also its diagnostic code.
@@ -267,6 +314,8 @@ pub enum DependencyReasonCode {
     CyclicVarTemplate,
     UnsupportedDispatch,
     UnsupportedMacroNamespace,
+    PackageNotInstalled,
+    PackageMacroUnavailable,
     UnresolvedCall,
     UnsupportedJinjaConstruct,
     InvalidDependencyCall,
@@ -291,6 +340,8 @@ impl DependencyReasonCode {
         Self::CyclicVarTemplate,
         Self::UnsupportedDispatch,
         Self::UnsupportedMacroNamespace,
+        Self::PackageNotInstalled,
+        Self::PackageMacroUnavailable,
         Self::UnresolvedCall,
         Self::UnsupportedJinjaConstruct,
         Self::InvalidDependencyCall,
@@ -314,6 +365,8 @@ impl DependencyReasonCode {
             Self::CyclicVarTemplate => "cyclic_var_template",
             Self::UnsupportedDispatch => "unsupported_dispatch",
             Self::UnsupportedMacroNamespace => "unsupported_macro_namespace",
+            Self::PackageNotInstalled => "package_not_installed",
+            Self::PackageMacroUnavailable => "package_macro_unavailable",
             Self::UnresolvedCall => "unresolved_call",
             Self::UnsupportedJinjaConstruct => "unsupported_jinja_construct",
             Self::InvalidDependencyCall => "invalid_dependency_call",
@@ -354,6 +407,8 @@ impl<L> DependencyReason<L> {
             Self::UnsupportedMacroNamespace { .. } => {
                 DependencyReasonCode::UnsupportedMacroNamespace
             }
+            Self::PackageNotInstalled { .. } => DependencyReasonCode::PackageNotInstalled,
+            Self::PackageMacroUnavailable { .. } => DependencyReasonCode::PackageMacroUnavailable,
             Self::UnresolvedCall { .. } => DependencyReasonCode::UnresolvedCall,
             Self::UnsupportedJinjaConstruct { .. } => {
                 DependencyReasonCode::UnsupportedJinjaConstruct
@@ -382,7 +437,9 @@ impl<L> DependencyReason<L> {
     /// written; it does not identify the package that owns the macro.
     pub fn namespace(&self) -> Option<&str> {
         match self {
-            Self::UnsupportedMacroNamespace { namespace, .. } => Some(namespace),
+            Self::UnsupportedMacroNamespace { namespace, .. }
+            | Self::PackageNotInstalled { namespace, .. }
+            | Self::PackageMacroUnavailable { namespace, .. } => Some(namespace),
             Self::UnsupportedDispatch { namespace, .. } => namespace.as_deref(),
             _ => None,
         }
@@ -397,6 +454,8 @@ impl<L> DependencyReason<L> {
             | Self::CyclicVarTemplate { at }
             | Self::UnsupportedDispatch { at, .. }
             | Self::UnsupportedMacroNamespace { at, .. }
+            | Self::PackageNotInstalled { at, .. }
+            | Self::PackageMacroUnavailable { at, .. }
             | Self::UnresolvedCall { at, .. }
             | Self::UnsupportedJinjaConstruct { at, .. }
             | Self::InvalidDependencyCall { at, .. }
@@ -451,6 +510,21 @@ impl<L> DependencyReason<L> {
             } => R::UnsupportedMacroNamespace {
                 namespace,
                 macro_name,
+                at: f(at),
+            },
+            R::PackageNotInstalled { namespace, at } => R::PackageNotInstalled {
+                namespace,
+                at: f(at),
+            },
+            R::PackageMacroUnavailable {
+                namespace,
+                macro_name,
+                cause,
+                at,
+            } => R::PackageMacroUnavailable {
+                namespace,
+                macro_name,
+                cause,
                 at: f(at),
             },
             R::UnresolvedCall { callee, at } => R::UnresolvedCall { callee, at: f(at) },
@@ -678,8 +752,13 @@ pub enum ProjectGap {
         stage: InputStage,
         failure: InputFailure,
     },
+    PackageNotInstalled {
+        package: String,
+    },
     /// A whole scope was not assessed.
-    NotAssessed { scope: ProjectScope },
+    NotAssessed {
+        scope: ProjectScope,
+    },
 }
 
 impl ProjectGap {
@@ -687,6 +766,7 @@ impl ProjectGap {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InputSkipped { .. } => "input_skipped",
+            Self::PackageNotInstalled { .. } => "package_not_installed",
             Self::NotAssessed { .. } => "not_assessed",
         }
     }

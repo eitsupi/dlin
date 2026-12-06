@@ -48,8 +48,13 @@ pub enum ExplorationGap {
         stage: InputStage,
         failure: InputFailure,
     },
+    PackageNotInstalled {
+        package: String,
+    },
     /// The dependencies of a whole scope were not assessed.
-    NotAssessed { scope: ProjectScope },
+    NotAssessed {
+        scope: ProjectScope,
+    },
 }
 
 impl From<ProjectGap> for ExplorationGap {
@@ -66,6 +71,7 @@ impl From<ProjectGap> for ExplorationGap {
                 stage,
                 failure,
             },
+            ProjectGap::PackageNotInstalled { package } => Self::PackageNotInstalled { package },
             ProjectGap::NotAssessed { scope } => Self::NotAssessed { scope },
         }
     }
@@ -78,7 +84,7 @@ pub(super) fn project_exploration_gaps(
 ) -> impl Iterator<Item = ExplorationGap> {
     gaps.iter()
         .filter(move |gap| match gap {
-            ProjectGap::InputSkipped { .. } => true,
+            ProjectGap::InputSkipped { .. } | ProjectGap::PackageNotInstalled { .. } => true,
             ProjectGap::NotAssessed { scope } => includes_scope(*scope),
         })
         .cloned()
@@ -91,6 +97,7 @@ impl ExplorationGap {
         match self {
             Self::UnresolvedDependencies { .. } => "unresolved_dependencies",
             Self::InputSkipped { .. } => "input_skipped",
+            Self::PackageNotInstalled { .. } => "package_not_installed",
             Self::NotAssessed { .. } => "not_assessed",
         }
     }

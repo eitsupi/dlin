@@ -196,7 +196,7 @@ union all select * from {{ source('raw', 'missing') }}"#,
 }
 
 #[test]
-fn ref_naming_another_package_keeps_its_edge_with_a_reason() {
+fn ref_naming_another_package_does_not_link_to_a_root_model() {
     let (_tmp, graph) = build_project(&[
         ("models/a.sql", "select 1"),
         (
@@ -204,7 +204,7 @@ fn ref_naming_another_package_keeps_its_edge_with_a_reason() {
             r#"select * from {{ ref('other_package', 'a') }}"#,
         ),
     ]);
-    assert!(has_edge(&graph, "model.a", "model.b"));
+    assert!(!has_edge(&graph, "model.a", "model.b"));
     assert_eq!(
         analysis(&graph, "model.b")["unresolved"],
         json!([{
@@ -555,5 +555,429 @@ fn reason_paths_are_relative_when_the_directory_is_not_canonical() {
     assert_eq!(
         analysis(&graph, "model.a")["unresolved"][0]["at"]["path"],
         "models/a.sql"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_macros_resolve_by_owner_and_keep_the_consumer_context() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let write = |path: &str, content: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    write(
+        "dbt_project.yml",
+        "name: root\npackages-install-path: vendor\n",
+    );
+    write(
+        "packages.yml",
+        "packages:\n  - local: ../package_a\n  - local: .\n",
+    );
+    write(
+        "../package_a/dbt_project.yml",
+        "name: alpha\nmacro-paths: [custom]\n",
+    );
+    write(
+        "../package_a/packages.yml",
+        "packages:\n  - local: ../package_b\n",
+    );
+    write(
+        "../package_a/custom/read.sql",
+        r#"
+{% macro read() %}{{ beta.read() }}{% endmacro %}
+{% macro opaque() %}{{ hidden() }}{% endmacro %}
+{% macro target() %}{{ ref('beta', 'input') }}{% endmacro %}
+"#,
+    );
+    write("../package_b/dbt_project.yml", "name: beta\n");
+    write(
+        "../package_b/macros/read.sql",
+        r#"
+{% macro read() %}{{ ref('input') }} {{ source('raw', 'events') }}{% endmacro %}
+"#,
+    );
+    write("vendor/unlisted/dbt_project.yml", "name: unlisted\n");
+    write(
+        "vendor/unlisted/macros/read.sql",
+        r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#,
+    );
+    write(
+        "macros/read.sql",
+        r#"
+{% macro read() %}{{ ref('wrong') }}{% endmacro %}
+{% macro hidden() %}{{ ref('wrong') }}{% endmacro %}
+"#,
+    );
+    write("models/input.sql", r#"select 1"#);
+    write("models/wrong.sql", r#"select 2"#);
+    write(
+        "models/sources.yml",
+        "version: 2\nsources:\n  - name: raw\n    tables: [{name: events}]\n",
+    );
+    write("models/consumer.sql", r#"{{ alpha.read() }}"#);
+    write(
+        "models/partial.sql",
+        r#"{{ alpha.opaque() }} {{ alpha.target() }} {{ unlisted.read() }}"#,
+    );
+    write("models/missing.sql", r#"{{ beta.read() }}"#);
+    symlink("..", root.join("vendor/ignored")).unwrap();
+    symlink("../../package_a", root.join("vendor/different_folder")).unwrap();
+    symlink("../../package_a", root.join("vendor/alias")).unwrap();
+    symlink("../../package_b", root.join("vendor/beta")).unwrap();
+
+    let build = || {
+        let project = DbtProject::load(&root).unwrap();
+        let discovered = discover_files(&project.resolve_paths(&root)).unwrap();
+        build_graph_report_with_macro_resolution(
+            &root,
+            &discovered,
+            &project.vars,
+            &project.macro_resolution(&root),
+        )
+        .unwrap()
+    };
+    let report = build();
+    let graph = report.graph();
+    assert!(has_edge(graph, "model.input", "model.consumer"));
+    assert!(has_edge(graph, "source.raw.events", "model.consumer"));
+    assert!(!has_edge(graph, "model.wrong", "model.consumer"));
+    assert_eq!(analysis(graph, "model.consumer"), complete());
+    // Unqualified calls inside a package macro are looked up from the
+    // rendered node, so alpha.opaque() reaches the root project's hidden().
+    assert!(has_edge(graph, "model.wrong", "model.partial"));
+    assert!(!has_edge(graph, "model.input", "model.partial"));
+    let partial = analysis(graph, "model.partial");
+    let types: std::collections::BTreeSet<_> = partial["unresolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reason| reason["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        ["unsupported_macro_namespace", "unsupported_ref_package"].into()
+    );
+
+    write(
+        "../package_b/macros/read.sql",
+        r#"{% macro read() %}{{ ref('wrong') }}{% endmacro %}"#,
+    );
+    assert!(has_edge(build().graph(), "model.wrong", "model.consumer"));
+
+    fs::remove_file(root.join("vendor/beta")).unwrap();
+    let report = build();
+    assert_eq!(
+        report.project_gaps(),
+        &[ProjectGap::PackageNotInstalled {
+            package: "beta".into()
+        }]
+    );
+    let diagnostics = crate::render::dependency_diagnostics::DependencyDiagnostics::collect(
+        report.graph(),
+        report.project_gaps(),
+        &[],
+        None,
+    );
+    assert_eq!(
+        diagnostics
+            .default_diagnostics()
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic
+                    .to_text()
+                    .contains("declared package 'beta' is not installed")
+            })
+            .count(),
+        1
+    );
+    for id in ["model.consumer", "model.missing"] {
+        let diagnosis = analysis(report.graph(), id);
+        assert_eq!(diagnosis["unresolved"][0]["type"], "package_not_installed");
+    }
+
+    symlink("../../gone", root.join("vendor/beta")).unwrap();
+    let report = build();
+    assert!(report.project_gaps().is_empty());
+    assert_eq!(
+        analysis(report.graph(), "model.missing")["unresolved"][0]["cause"],
+        "incomplete_inventory"
+    );
+}
+
+#[test]
+fn declared_packages_with_the_same_project_name_are_ambiguous() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("dbt_project.yml"), "name: root\n").unwrap();
+    fs::write(
+        root.join("package-lock.yml"),
+        "packages: [{name: first}, {name: second}]\n",
+    )
+    .unwrap();
+    for slot in ["first", "second"] {
+        let package = root.join("dbt_packages").join(slot);
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("dbt_project.yml"),
+            "name: collision\nmacro-paths: []\n",
+        )
+        .unwrap();
+    }
+    fs::create_dir(root.join("models")).unwrap();
+    fs::write(
+        root.join("models/consumer.sql"),
+        r#"{{ collision.read() }}"#,
+    )
+    .unwrap();
+    let project = DbtProject::load(root).unwrap();
+    let discovered = discover_files(&project.resolve_paths(root)).unwrap();
+    let report = build_graph_report_with_macro_resolution(
+        root,
+        &discovered,
+        &project.vars,
+        &project.macro_resolution(root),
+    )
+    .unwrap();
+    let diagnosis = analysis(report.graph(), "model.consumer");
+    assert_eq!(diagnosis["unresolved"][0]["cause"], "ambiguous_package");
+}
+
+#[test]
+fn unlocked_hub_macros_require_matching_project_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("dbt_project.yml"), r#"name: root"#).unwrap();
+    fs::write(
+        root.join("packages.yml"),
+        r#"packages:
+  - package: dbt-labs/dbt_utils
+  - package: example/mismatched
+  - package: example/missing
+  - git: https://example.com/opaque.git
+"#,
+    )
+    .unwrap();
+    for (slot, owner) in [
+        ("dbt_utils", "dbt_utils"),
+        ("mismatched", "different"),
+        ("opaque", "opaque"),
+    ] {
+        let package = root.join("dbt_packages").join(slot);
+        fs::create_dir_all(package.join("macros")).unwrap();
+        fs::write(package.join("dbt_project.yml"), format!("name: {owner}")).unwrap();
+        fs::write(
+            package.join("macros/read.sql"),
+            r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#,
+        )
+        .unwrap();
+    }
+    fs::create_dir(root.join("models")).unwrap();
+    for (model, sql) in [
+        ("input", r#"select 1"#),
+        ("consumer", r#"{{ dbt_utils.read() }}"#),
+        ("mismatch", r#"{{ mismatched.read() }}"#),
+        ("wrong_owner", r#"{{ different.read() }}"#),
+        ("missing", r#"{{ missing.read() }}"#),
+        ("git_package", r#"{{ opaque.read() }}"#),
+    ] {
+        fs::write(root.join("models").join(format!("{model}.sql")), sql).unwrap();
+    }
+    let project = DbtProject::load(root).unwrap();
+    let discovered = discover_files(&project.resolve_paths(root)).unwrap();
+    let build = || {
+        build_graph_report_with_macro_resolution(
+            root,
+            &discovered,
+            &project.vars,
+            &project.macro_resolution(root),
+        )
+        .unwrap()
+    };
+    let report = build();
+    let graph = report.graph();
+    assert_eq!(analysis(graph, "model.consumer"), complete());
+    assert!(has_edge(graph, "model.input", "model.consumer"));
+    for model in [
+        "model.mismatch",
+        "model.missing",
+        "model.wrong_owner",
+        "model.git_package",
+    ] {
+        assert!(!has_edge(graph, "model.input", model));
+    }
+    for model in ["model.mismatch", "model.missing"] {
+        assert_eq!(
+            analysis(graph, model)["unresolved"][0]["cause"],
+            "incomplete_inventory"
+        );
+    }
+    assert!(report.project_gaps().is_empty());
+
+    fs::write(
+        root.join("package-lock.yml"),
+        r#"packages:
+  - package: dbt-labs/dbt_utils
+    name: installed_under_another_name
+"#,
+    )
+    .unwrap();
+    fs::rename(
+        root.join("dbt_packages/dbt_utils"),
+        root.join("dbt_packages/installed_under_another_name"),
+    )
+    .unwrap();
+    fs::rename(
+        root.join("dbt_packages/opaque"),
+        root.join("dbt_packages/dbt_utils"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("dbt_packages/dbt_utils/dbt_project.yml"),
+        r#"name: dbt_utils"#,
+    )
+    .unwrap();
+    let report = build();
+    assert!(has_edge(report.graph(), "model.input", "model.consumer"));
+    // The conflicting slot is ignored because the lock supplies the installation name.
+    assert!(report.project_gaps().is_empty());
+}
+
+/// Write `files` under a temporary directory and build the project at
+/// `root` with package macro resolution.
+fn build_with_packages(root: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, GraphBuild) {
+    let tmp = tempfile::tempdir().unwrap();
+    for (path, content) in files {
+        let path = tmp.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let root = tmp.path().join(root).canonicalize().unwrap();
+    let project = DbtProject::load(&root).unwrap();
+    let discovered = discover_files(&project.resolve_paths(&root)).unwrap();
+    let report = build_graph_report_with_macro_resolution(
+        &root,
+        &discovered,
+        &project.vars,
+        &project.macro_resolution(&root),
+    )
+    .unwrap();
+    (tmp, report)
+}
+
+#[test]
+fn root_override_of_a_context_function_applies_inside_package_macros() {
+    let (_tmp, report) = build_with_packages(
+        ".",
+        &[
+            ("dbt_project.yml", r#"name: root"#),
+            ("package-lock.yml", r#"packages: [{name: pkg}]"#),
+            ("dbt_packages/pkg/dbt_project.yml", r#"name: pkg"#),
+            (
+                "dbt_packages/pkg/macros/read.sql",
+                r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#,
+            ),
+            (
+                "macros/ref.sql",
+                r#"{% macro ref(name) %}{{ return(builtins.ref('other')) }}{% endmacro %}"#,
+            ),
+            ("models/input.sql", r#"select 1"#),
+            ("models/other.sql", r#"select 2"#),
+            ("models/consumer.sql", r#"{{ pkg.read() }}"#),
+        ],
+    );
+    let graph = report.graph();
+    assert!(!has_edge(graph, "model.input", "model.consumer"));
+    assert!(has_edge(graph, "model.other", "model.consumer"));
+    assert_eq!(analysis(graph, "model.consumer"), complete());
+}
+
+#[test]
+fn package_namespace_takes_precedence_over_a_macro_of_the_same_name() {
+    let (_tmp, report) = build_with_packages(
+        ".",
+        &[
+            ("dbt_project.yml", r#"name: root"#),
+            ("package-lock.yml", r#"packages: [{name: pkg}]"#),
+            ("dbt_packages/pkg/dbt_project.yml", r#"name: pkg"#),
+            (
+                "dbt_packages/pkg/macros/read.sql",
+                r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#,
+            ),
+            (
+                "macros/pkg.sql",
+                r#"{% macro pkg() %}{{ ref('other') }}{% endmacro %}"#,
+            ),
+            ("models/input.sql", r#"select 1"#),
+            ("models/other.sql", r#"select 2"#),
+            ("models/consumer.sql", r#"{{ pkg.read() }}"#),
+        ],
+    );
+    let graph = report.graph();
+    assert!(has_edge(graph, "model.input", "model.consumer"));
+    assert!(!has_edge(graph, "model.other", "model.consumer"));
+    assert_eq!(analysis(graph, "model.consumer"), complete());
+}
+
+#[test]
+fn local_packages_installed_as_copies_are_resolved() {
+    let shared = |name: &'static str| {
+        [
+            ("dbt_project.yml", format!("name: {name}")),
+            (
+                "macros/read.sql",
+                r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#.to_owned(),
+            ),
+        ]
+    };
+    let mut files: Vec<(String, String)> = vec![
+        ("project/dbt_project.yml".into(), r#"name: root"#.into()),
+        (
+            "project/packages.yml".into(),
+            "packages:\n  - local: ../shared\n  - local: ../renamed\n".into(),
+        ),
+        // The source of this package is gone; the lockfile names its copy.
+        (
+            "project/package-lock.yml".into(),
+            "packages:\n  - local: ../gone\n    name: orphan\n".into(),
+        ),
+        ("project/models/input.sql".into(), r#"select 1"#.into()),
+        (
+            "project/models/consumer.sql".into(),
+            r#"{{ shared.read() }} {{ orphan.read() }}"#.into(),
+        ),
+        (
+            "project/models/mismatch.sql".into(),
+            r#"{{ renamed.read() }}"#.into(),
+        ),
+    ];
+    for (dir, name) in [
+        ("shared", "shared"),
+        ("project/dbt_packages/shared", "shared"),
+        ("project/dbt_packages/orphan", "orphan"),
+        ("renamed", "renamed"),
+        // A stale copy that declares another name is not used.
+        ("project/dbt_packages/renamed", "other"),
+    ] {
+        for (path, content) in shared(name) {
+            files.push((format!("{dir}/{path}"), content));
+        }
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    let (_tmp, report) = build_with_packages("project", &files);
+    let graph = report.graph();
+    assert!(has_edge(graph, "model.input", "model.consumer"));
+    assert_eq!(analysis(graph, "model.consumer"), complete());
+    assert!(!has_edge(graph, "model.input", "model.mismatch"));
+    assert_eq!(
+        analysis(graph, "model.mismatch")["unresolved"][0]["cause"],
+        "incomplete_inventory"
     );
 }

@@ -636,7 +636,7 @@ dispatch:
             root,
             &files,
             &project.vars,
-            &project.macro_resolution(),
+            &project.macro_resolution(root),
         )
         .unwrap()
         .into_graph();

@@ -494,6 +494,9 @@ impl<'a> Interp<'a> {
 
     /// A name that is not bound in the template.
     pub(super) fn global(&self, name: &str, span: Span) -> Option<AValue> {
+        // Unqualified names are looked up from the node being rendered, also
+        // inside a package macro, as dbt does: the root project's macros
+        // (including overrides of ref() or source()), then context members.
         if let Some(def) = self.library.get(name) {
             return Some(AValue::Macro(MacroRef {
                 def: def.clone(),
@@ -620,7 +623,15 @@ impl<'a> Interp<'a> {
             return Ok(st
                 .lookup(name)
                 .cloned()
-                .or_else(|| self.global(name, expr.span))
+                .or_else(|| {
+                    if self.library.packages.contains_key(name.as_ref())
+                        || self.library.is_root(name)
+                    {
+                        Some(AValue::MacroNamespace(name.clone()))
+                    } else {
+                        self.global(name, expr.span)
+                    }
+                })
                 .unwrap_or_else(|| AValue::MacroNamespace(name.clone())));
         }
         self.eval(st, expr)
@@ -679,18 +690,35 @@ impl<'a> Interp<'a> {
             AValue::Builtin(Builtin::Config) if matches!(name, "get" | "require") => {
                 AValue::Builtin(Builtin::ConfigGet)
             }
-            AValue::MacroNamespace(namespace) => self
-                .library
-                .namespace_member(namespace, name)
-                .unwrap_or_else(|| {
-                    AValue::Unknown(Causes::one(DependencyReason::UnsupportedMacroNamespace {
-                        namespace: namespace.to_string(),
-                        macro_name: name.to_owned(),
-                        at: self.site(span),
-                    }))
-                }),
+            AValue::MacroNamespace(namespace) => self.namespace_member(namespace, name, span),
             AValue::Macro(_) | AValue::Builtin(_) => AValue::undefined(),
         }
+    }
+
+    fn namespace_member(&self, namespace: &str, name: &str, span: Span) -> AValue {
+        use crate::parser::jinja::interp::library::NamespaceFailure;
+        let member = self.library.namespace_member(namespace, name);
+        member.unwrap_or_else(|failure| {
+            let at = self.site(span);
+            let namespace = namespace.to_string();
+            let reason = match failure {
+                NamespaceFailure::Unknown => DependencyReason::UnsupportedMacroNamespace {
+                    namespace,
+                    macro_name: name.to_owned(),
+                    at,
+                },
+                NamespaceFailure::MissingPackage => {
+                    DependencyReason::PackageNotInstalled { namespace, at }
+                }
+                NamespaceFailure::Unavailable(cause) => DependencyReason::PackageMacroUnavailable {
+                    namespace,
+                    macro_name: name.to_owned(),
+                    cause,
+                    at,
+                },
+            };
+            AValue::Unknown(Causes::one(reason))
+        })
     }
 
     pub(super) fn get_item(&self, st: &State, object: &AValue, key: &AValue, span: Span) -> AValue {

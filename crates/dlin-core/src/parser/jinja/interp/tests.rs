@@ -1285,6 +1285,7 @@ fn complex_var_template_chains_share_the_parser_token_limit() {
 fn root_macro_resolution() -> crate::parser::project::MacroResolution {
     crate::parser::project::MacroResolution {
         root_namespace: "root".to_owned(),
+        install_dir: None,
         dispatch_overrides: Default::default(),
     }
 }

@@ -189,6 +189,8 @@ impl<'a> Interp<'a> {
                         reason,
                         DependencyReason::UnsupportedDispatch { .. }
                             | DependencyReason::UnsupportedMacroNamespace { .. }
+                            | DependencyReason::PackageNotInstalled { .. }
+                            | DependencyReason::PackageMacroUnavailable { .. }
                             | DependencyReason::UnresolvedCall { .. }
                     )
                 });

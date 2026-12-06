@@ -7,11 +7,27 @@ use std::sync::Arc;
 use super::convert::parse_macro_file;
 use super::ir::{MacroDef, SourceId, Stmt};
 use super::value::{AValue, Closure, MacroRef};
+use crate::graph::dependency::PackageMacroFailure;
 use crate::parser::project::MacroResolution;
+
+#[derive(Debug)]
+pub(crate) enum PackageLibrary {
+    Installed(Box<MacroLibrary>),
+    Missing,
+    Incomplete,
+    Ambiguous,
+}
+
+pub(super) enum NamespaceFailure {
+    Unknown,
+    MissingPackage,
+    Unavailable(PackageMacroFailure),
+}
 
 /// The macros defined in the project's macro files.
 #[derive(Debug, Default)]
 pub(crate) struct MacroLibrary {
+    pub(crate) packages: HashMap<String, PackageLibrary>,
     macros: HashMap<Arc<str>, Arc<MacroDef>>,
     duplicates: HashSet<Arc<str>>,
     adapter_overrides: HashSet<Arc<str>>,
@@ -27,10 +43,15 @@ pub(crate) struct MacroLibrary {
 impl MacroLibrary {
     /// Parse macro files. When several files define the same macro, the
     /// first in the given order is used.
+    #[cfg(test)]
     pub(crate) fn new(files: &[(PathBuf, String)]) -> Self {
+        Self::parse(files, 0)
+    }
+
+    pub(crate) fn parse(files: &[(PathBuf, String)], offset: usize) -> Self {
         let mut library = MacroLibrary::default();
         for (index, (path, source)) in files.iter().enumerate() {
-            let id = SourceId::MacroFile(u32::try_from(index).unwrap_or(u32::MAX));
+            let id = SourceId::MacroFile(u32::try_from(index + offset).unwrap_or(u32::MAX));
             match parse_macro_file(source, id) {
                 Ok(template) => {
                     super::eval::collect_set_literals(&template.body, &mut library.set_literals);
@@ -71,25 +92,62 @@ impl MacroLibrary {
         self
     }
 
-    pub(super) fn namespace_member(&self, namespace: &str, name: &str) -> Option<AValue> {
-        if self.resolution.as_ref()?.root_namespace != namespace
-            || namespace == "dbt"
-            || self.duplicates.contains(name)
-        {
-            return None;
+    pub(super) fn namespace_member(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<AValue, NamespaceFailure> {
+        use NamespaceFailure::{MissingPackage, Unavailable, Unknown};
+        let library = match self.packages.get(namespace).filter(|_| namespace != "dbt") {
+            Some(PackageLibrary::Installed(library)) if library.inventory_incomplete => {
+                return Err(Unavailable(PackageMacroFailure::IncompleteInventory));
+            }
+            Some(PackageLibrary::Installed(library)) => library.as_ref(),
+            Some(PackageLibrary::Missing) => return Err(MissingPackage),
+            Some(PackageLibrary::Incomplete) => {
+                return Err(Unavailable(PackageMacroFailure::IncompleteInventory));
+            }
+            Some(PackageLibrary::Ambiguous) => {
+                return Err(Unavailable(PackageMacroFailure::AmbiguousPackage));
+            }
+            None if self.is_root(namespace) && !self.duplicates.contains(name) => self,
+            None => return Err(Unknown),
+        };
+        if library.duplicates.contains(name) {
+            return Err(Unavailable(PackageMacroFailure::AmbiguousMacro));
         }
-        self.get(name).map(|def| {
-            AValue::Macro(MacroRef {
-                def: def.clone(),
-                closure: Closure::Project,
+        library
+            .get(name)
+            .map(|def| {
+                AValue::Macro(MacroRef {
+                    def: def.clone(),
+                    closure: Closure::Project,
+                })
             })
-        })
+            .ok_or(if self.is_root(namespace) {
+                Unknown
+            } else {
+                Unavailable(PackageMacroFailure::MissingMacro)
+            })
+    }
+
+    pub(crate) fn mark_incomplete(&mut self, incomplete: bool) {
+        self.inventory_incomplete = incomplete || !self.unparsed.is_empty();
+    }
+
+    pub(super) fn is_root(&self, namespace: &str) -> bool {
+        namespace != "dbt"
+            && self
+                .resolution
+                .as_ref()
+                .is_some_and(|r| r.root_namespace == namespace)
     }
 
     pub(super) fn dispatch(&self, name: &str, namespace: &str) -> Option<AValue> {
         // A named search of the root package is closed. No internal or
         // installed package can supply an earlier implementation in it.
-        if self.inventory_incomplete
+        if !self.is_root(namespace)
+            || self.inventory_incomplete
             || self
                 .resolution
                 .as_ref()?
@@ -102,6 +160,7 @@ impl MacroLibrary {
             return None;
         }
         self.namespace_member(namespace, &format!("default__{name}"))
+            .ok()
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<MacroDef>> {

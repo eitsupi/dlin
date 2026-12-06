@@ -16,7 +16,7 @@ use crate::graph::dependency::{
 use crate::graph::types::{ExposureInfo, OwnerInfo};
 use crate::parser::columns::extract_select_columns;
 use crate::parser::discovery::{DiscoveredFiles, SkippedInput};
-use crate::parser::jinja::interp::{DependencyExtraction, MacroLibrary};
+use crate::parser::jinja::interp::{DependencyExtraction, MacroLibrary, PackageLibrary};
 use crate::parser::project::sql_file_stem;
 use crate::parser::sql::recovery::literal_calls;
 use crate::parser::sql::{RefCall, SourceCall};
@@ -27,7 +27,11 @@ use crate::parser::yaml_schema::{
 
 /// Parse the project's macro files, recording the files
 /// that cannot be read or parsed.
-fn load_macro_library(files: &DiscoveredFiles, skipped: &mut Vec<SkippedInput>) -> MacroLibrary {
+fn load_macro_library(
+    files: &DiscoveredFiles,
+    skipped: &mut Vec<SkippedInput>,
+    offset: usize,
+) -> MacroLibrary {
     let mut sources: Vec<(PathBuf, String)> = Vec::new();
     for path in &files.macro_sql_files {
         let content = std::fs::read(path)
@@ -43,7 +47,7 @@ fn load_macro_library(files: &DiscoveredFiles, skipped: &mut Vec<SkippedInput>) 
             }),
         }
     }
-    let library = MacroLibrary::new(&sources);
+    let library = MacroLibrary::parse(&sources, offset);
     skipped.extend(library.unparsed.iter().map(|path| SkippedInput {
         path: path.clone(),
         kind: InputKind::Macro,
@@ -192,11 +196,15 @@ impl<'a> GraphBuilder<'a> {
         if let Some(package) = &call.package
             && *package != self.project_name
         {
-            reasons.push(DependencyReason::UnsupportedRefPackage {
-                package: package.clone(),
-                name: call.name.clone(),
-                at: at.clone(),
-            });
+            self.add_reasons(
+                owner,
+                [DependencyReason::UnsupportedRefPackage {
+                    package: package.clone(),
+                    name: call.name.clone(),
+                    at,
+                }],
+            );
+            return;
         }
         if call.version.is_none() {
             let candidates = ref_candidates(&call.name, &self.node_map, &self.graph);
@@ -729,8 +737,9 @@ fn process_exposures(gb: &mut GraphBuilder, exposures: &[(ExposureDefinition, Pa
                     reasons.push(DependencyReason::UnsupportedRefPackage {
                         package: package.clone(),
                         name: call.name.clone(),
-                        at: at.clone(),
+                        at,
                     });
+                    continue;
                 }
                 match &call.version {
                     Some(v) => targets.push((
@@ -1151,6 +1160,7 @@ pub fn build_graph_report(
 ) -> Result<GraphBuild> {
     let resolution = crate::parser::project::MacroResolution {
         root_namespace: project_name.to_owned(),
+        install_dir: None,
         dispatch_overrides: crate::parser::project::DispatchOverrides::Unknown,
     };
     build_graph_report_with_macro_resolution(project_dir, files, vars, &resolution)
@@ -1167,10 +1177,55 @@ pub fn build_graph_report_with_macro_resolution(
     let project_name = resolution.root_namespace.as_str();
     let mut skipped = files.skipped_inputs.clone();
     let skipped_before_macros = skipped.len();
-    let library = load_macro_library(files, &mut skipped).with_resolution(
+    let mut library = load_macro_library(files, &mut skipped, 0).with_resolution(
         resolution,
         files.macro_inventory_incomplete || skipped.len() != skipped_before_macros,
     );
+    use crate::parser::package_macros::{PackageMacros, discover};
+    let mut offset = files.macro_sql_files.len();
+    let mut package_gaps = Vec::new();
+    for (name, package) in discover(
+        project_dir,
+        resolution.install_dir.as_deref(),
+        project_name,
+        &mut skipped,
+    ) {
+        let input = match package {
+            PackageMacros::Missing => {
+                package_gaps.push(ProjectGap::PackageNotInstalled {
+                    package: name.clone(),
+                });
+                PackageLibrary::Missing
+            }
+            PackageMacros::Incomplete => PackageLibrary::Incomplete,
+            PackageMacros::Ambiguous => PackageLibrary::Ambiguous,
+            PackageMacros::Installed { path, project } => {
+                let mut paths = project.resolve_paths(&path);
+                let dynamic = project.macro_paths.iter().any(|path| {
+                    ["{{", "{%", "{#"]
+                        .iter()
+                        .any(|marker| path.contains(marker))
+                });
+                paths.model_paths.clear();
+                paths.seed_paths.clear();
+                paths.snapshot_paths.clear();
+                paths.test_paths.clear();
+                paths.analysis_paths.clear();
+                if dynamic {
+                    PackageLibrary::Incomplete
+                } else {
+                    let package_files = crate::parser::discovery::discover_files(&paths)?;
+                    let before = skipped.len();
+                    skipped.extend(package_files.skipped_inputs.iter().cloned());
+                    let mut macros = load_macro_library(&package_files, &mut skipped, offset);
+                    offset += package_files.macro_sql_files.len();
+                    macros.mark_incomplete(skipped.len() != before);
+                    PackageLibrary::Installed(Box::new(macros))
+                }
+            }
+        };
+        library.packages.insert(name, input);
+    }
     // SQL mode analyses the root project. Its own package-scoped vars
     // override the global entries for all nodes analysed in this scope.
     let scoped_vars = vars
@@ -1236,7 +1291,7 @@ pub fn build_graph_report_with_macro_resolution(
 
     Ok(GraphBuild::new(
         gb.graph,
-        project_gaps(skipped, project_dir),
+        [project_gaps(skipped, project_dir), package_gaps].concat(),
     ))
 }
 

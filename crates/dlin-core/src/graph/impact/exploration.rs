@@ -159,6 +159,7 @@ impl DependencyPolicy {
             ExplorationGap::UnresolvedDependencies { reasons, .. } => {
                 !reasons.is_empty() && reasons.iter().all(|reason| self.accepts_reason(reason))
             }
+            ExplorationGap::PackageNotInstalled { .. } => false,
             ExplorationGap::InputSkipped { .. } => self.allow_input_skipped,
             ExplorationGap::NotAssessed { scope } => self.not_assessed.contains(scope),
         }
