@@ -33,6 +33,7 @@ struct Dependencies {
 struct Package {
     name: Option<String>,
     local: Option<PathBuf>,
+    package: Option<String>,
 }
 
 fn dependencies(root: &Path, skipped: &mut Vec<SkippedInput>) -> Vec<Package> {
@@ -70,6 +71,14 @@ fn simple_name(name: &str) -> bool {
         && !["{{", "{%", "{#"]
             .iter()
             .any(|marker| name.contains(marker))
+}
+
+fn named_hub_packages(packages: &[Package]) -> BTreeSet<&str> {
+    packages
+        .iter()
+        .filter(|package| package.name.as_deref().is_some_and(simple_name))
+        .filter_map(|package| package.package.as_deref())
+        .collect()
 }
 
 pub(crate) fn discover(
@@ -110,33 +119,65 @@ pub(crate) fn discover(
     let mut visited = BTreeSet::from([root.clone()]);
     let mut result = BTreeMap::new();
     let mut owners = BTreeMap::new();
+    let root_dependencies = dependencies(&root, skipped);
+    let root_named_hub_packages = named_hub_packages(&root_dependencies);
     while let Some(parent) = pending.pop() {
-        for package in dependencies(&parent, skipped) {
+        let nested_dependencies;
+        let declarations = if parent == root {
+            &root_dependencies
+        } else {
+            nested_dependencies = dependencies(&parent, skipped);
+            &nested_dependencies
+        };
+        let named_packages = named_hub_packages(declarations);
+        for package in declarations {
+            let hub_slot = package
+                .package
+                .as_deref()
+                .filter(|slug| {
+                    package.name.is_none()
+                        && package.local.is_none()
+                        && !root_named_hub_packages.contains(slug)
+                        && !named_packages.contains(slug)
+                })
+                .and_then(|slug| slug.rsplit_once('/'))
+                .filter(|(publisher, name)| simple_name(publisher) && simple_name(name))
+                .map(|(_, name)| name);
+            // An inferred slot that cannot be verified cannot claim a built-in
+            // namespace or replace the root project's own namespace.
+            let report_failure = hub_slot.is_none_or(|slot| slot != root_name && slot != "dbt");
             let local = package.local.as_ref().map(|path| parent.join(path));
             let local_root = local.as_ref().and_then(|path| path.canonicalize().ok());
-            let name = package.name.filter(|name| simple_name(name)).or_else(|| {
-                local_root.as_ref().and_then(|path| {
-                    if path == &root {
-                        Some(root_name.to_owned())
-                    } else {
-                        projects
-                            .entry(path.clone())
-                            .or_insert_with(|| DbtProject::load(path).ok().map(Arc::new))
-                            .as_ref()
-                            .map(|project| project.name.clone())
-                    }
-                })
-            });
+            let name = package
+                .name
+                .as_ref()
+                .filter(|name| simple_name(name))
+                .cloned()
+                .or_else(|| {
+                    local_root.as_ref().and_then(|path| {
+                        if path == &root {
+                            Some(root_name.to_owned())
+                        } else {
+                            projects
+                                .entry(path.clone())
+                                .or_insert_with(|| DbtProject::load(path).ok().map(Arc::new))
+                                .as_ref()
+                                .map(|project| project.name.clone())
+                        }
+                    })
+                });
+            let name = name.or_else(|| hub_slot.map(str::to_owned));
             let installed = match (&local, &local_root) {
                 (_, Some(path)) => installed_roots.get(path),
                 (None, None) => name.as_ref().and_then(|name| entries.get(name)),
                 (Some(_), None) => None,
             };
             let Some(path) = installed else {
-                if let Some(name) = name {
+                if report_failure && let Some(name) = name {
                     let state = match install_dir {
                         Some(dir)
-                            if install_path_known
+                            if hub_slot.is_none()
+                                && install_path_known
                                 && std::fs::symlink_metadata(dir.join(&name))
                                     .is_err_and(|err| err.kind() == ErrorKind::NotFound) =>
                         {
@@ -149,6 +190,11 @@ pub(crate) fn discover(
                 continue;
             };
             if path == &root {
+                if report_failure && let Some(slot) = hub_slot.filter(|slot| *slot != root_name) {
+                    result
+                        .entry(slot.to_owned())
+                        .or_insert(PackageMacros::Incomplete);
+                }
                 continue;
             }
             let Some(project) = projects
@@ -156,7 +202,7 @@ pub(crate) fn discover(
                 .or_insert_with(|| DbtProject::load(path).ok().map(Arc::new))
                 .as_ref()
             else {
-                if let Some(name) = &name {
+                if report_failure && let Some(name) = &name {
                     result
                         .entry(name.clone())
                         .or_insert(PackageMacros::Incomplete);
@@ -164,6 +210,14 @@ pub(crate) fn discover(
                 continue;
             };
             let owner = &project.name;
+            if let Some(slot) = hub_slot.filter(|slot| *slot != owner) {
+                if report_failure {
+                    result
+                        .entry(slot.to_owned())
+                        .or_insert(PackageMacros::Incomplete);
+                }
+                continue;
+            }
             if !simple_name(owner) || owner == "dbt" {
                 continue;
             }

@@ -749,3 +749,103 @@ fn declared_packages_with_the_same_project_name_are_ambiguous() {
     let diagnosis = analysis(report.graph(), "model.consumer");
     assert_eq!(diagnosis["unresolved"][0]["cause"], "ambiguous_package");
 }
+
+#[test]
+fn unlocked_hub_macros_require_matching_project_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("dbt_project.yml"), r#"name: root"#).unwrap();
+    fs::write(
+        root.join("packages.yml"),
+        r#"packages:
+  - package: dbt-labs/dbt_utils
+  - package: example/mismatched
+  - package: example/missing
+  - git: https://example.com/opaque.git
+"#,
+    )
+    .unwrap();
+    for (slot, owner) in [
+        ("dbt_utils", "dbt_utils"),
+        ("mismatched", "different"),
+        ("opaque", "opaque"),
+    ] {
+        let package = root.join("dbt_packages").join(slot);
+        fs::create_dir_all(package.join("macros")).unwrap();
+        fs::write(package.join("dbt_project.yml"), format!("name: {owner}")).unwrap();
+        fs::write(
+            package.join("macros/read.sql"),
+            r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#,
+        )
+        .unwrap();
+    }
+    fs::create_dir(root.join("models")).unwrap();
+    for (model, sql) in [
+        ("input", r#"select 1"#),
+        ("consumer", r#"{{ dbt_utils.read() }}"#),
+        ("mismatch", r#"{{ mismatched.read() }}"#),
+        ("wrong_owner", r#"{{ different.read() }}"#),
+        ("missing", r#"{{ missing.read() }}"#),
+        ("git_package", r#"{{ opaque.read() }}"#),
+    ] {
+        fs::write(root.join("models").join(format!("{model}.sql")), sql).unwrap();
+    }
+    let project = DbtProject::load(root).unwrap();
+    let discovered = discover_files(&project.resolve_paths(root)).unwrap();
+    let build = || {
+        build_graph_report_with_macro_resolution(
+            root,
+            &discovered,
+            &project.vars,
+            &project.macro_resolution(root),
+        )
+        .unwrap()
+    };
+    let report = build();
+    let graph = report.graph();
+    assert_eq!(analysis(graph, "model.consumer"), complete());
+    assert!(has_edge(graph, "model.input", "model.consumer"));
+    for model in [
+        "model.mismatch",
+        "model.missing",
+        "model.wrong_owner",
+        "model.git_package",
+    ] {
+        assert!(!has_edge(graph, "model.input", model));
+    }
+    for model in ["model.mismatch", "model.missing"] {
+        assert_eq!(
+            analysis(graph, model)["unresolved"][0]["cause"],
+            "incomplete_inventory"
+        );
+    }
+    assert!(report.project_gaps().is_empty());
+
+    fs::write(
+        root.join("package-lock.yml"),
+        r#"packages:
+  - package: dbt-labs/dbt_utils
+    name: installed_under_another_name
+"#,
+    )
+    .unwrap();
+    fs::rename(
+        root.join("dbt_packages/dbt_utils"),
+        root.join("dbt_packages/installed_under_another_name"),
+    )
+    .unwrap();
+    fs::rename(
+        root.join("dbt_packages/opaque"),
+        root.join("dbt_packages/dbt_utils"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("dbt_packages/dbt_utils/dbt_project.yml"),
+        r#"name: dbt_utils"#,
+    )
+    .unwrap();
+    let report = build();
+    assert!(has_edge(report.graph(), "model.input", "model.consumer"));
+    // The conflicting slot is ignored because the lock supplies the installation name.
+    assert!(report.project_gaps().is_empty());
+}
