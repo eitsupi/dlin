@@ -624,7 +624,8 @@ impl<'a> Interp<'a> {
                 .lookup(name)
                 .cloned()
                 .or_else(|| {
-                    if self.library.packages.contains_key(name.as_ref())
+                    if name.as_ref() == "dbt"
+                        || self.library.packages.contains_key(name.as_ref())
                         || self.library.is_root(name)
                     {
                         Some(AValue::MacroNamespace(name.clone()))

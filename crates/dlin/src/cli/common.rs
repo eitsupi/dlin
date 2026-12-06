@@ -57,11 +57,12 @@ Data sources:
                   dependency or branch. Values known only at run time (target,
                   env_var() without a default, run_query() results) do not select
                   dependencies; execute is false, as in dbt parsing.
-                  Resolves root project macro calls and qualified calls to installed
-                  packages backed by project dependencies. Unqualified calls, also
-                  inside package macros, are looked up in the root project, as in
-                  dbt. Dispatch outside the root namespace can leave dependencies
-                  partial (see dependency_analysis).
+                  Resolves macros of the root project and of installed packages
+                  backed by project dependencies. Unqualified calls, also inside
+                  package macros, are looked up in the root project, as in dbt.
+                  adapter.dispatch() is resolved when the choice does not depend on
+                  the adapter. Calls into dbt's internal macros and adapter-dependent
+                  dispatch can leave dependencies partial (see dependency_analysis).
                   Generic tests (not_null, unique, etc.) are inferred from YAML declarations
                   with dlin-specific IDs — use manifest mode for exact dependency resolution.
   manifest        Read a pre-compiled manifest.json, the dependency graph recorded by

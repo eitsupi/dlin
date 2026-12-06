@@ -474,16 +474,22 @@ pub struct MacroResolution {
     pub(crate) dispatch_overrides: DispatchOverrides,
 }
 
-/// Namespaces for which the root's default dispatch order cannot be assumed.
+/// Ordered namespace overrides from the root project's dispatch configuration.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum DispatchOverrides {
-    /// No project dispatch overrides were configured.
     #[default]
     None,
-    /// The namespaces with configured overrides, including empty search orders.
-    Namespaces(Vec<String>),
-    /// The affected namespaces could not be determined from the configuration.
+    Orders(HashMap<String, Option<Vec<String>>>),
+    /// An invalid or dynamic namespace could affect any dispatch.
     Unknown,
+}
+
+fn static_string(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|value| {
+        !["{{", "{%", "{#"]
+            .iter()
+            .any(|marker| value.contains(marker))
+    })
 }
 
 impl DispatchOverrides {
@@ -494,31 +500,32 @@ impl DispatchOverrides {
         let Some(entries) = value.as_array() else {
             return Self::Unknown;
         };
-        let mut names = Vec::new();
+        let mut orders = HashMap::new();
         for entry in entries {
-            let Some(name) = entry
-                .get("macro_namespace")
-                .and_then(serde_json::Value::as_str)
-            else {
+            let Some(name) = entry.get("macro_namespace").and_then(static_string) else {
                 return Self::Unknown;
             };
-            // A templated namespace could resolve to any name.
-            if ["{{", "{%", "{#"]
-                .iter()
-                .any(|marker| name.contains(marker))
-            {
-                return Self::Unknown;
-            }
-            names.push(name.to_owned());
+            let order = entry
+                .get("search_order")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|order| {
+                    order
+                        .iter()
+                        .map(|value| static_string(value).map(str::to_owned))
+                        .collect()
+                });
+            orders.insert(name.to_owned(), order);
         }
-        Self::Namespaces(names)
+        Self::Orders(orders)
     }
 
-    pub(crate) fn affects(&self, namespace: &str) -> bool {
+    pub(crate) fn order(&self, namespace: &str) -> Result<Option<&[String]>, ()> {
         match self {
-            Self::None => false,
-            Self::Namespaces(names) => names.iter().any(|name| name == namespace),
-            Self::Unknown => true,
+            Self::None => Ok(None),
+            Self::Orders(orders) => orders
+                .get(namespace)
+                .map_or(Ok(None), |order| order.as_deref().map(Some).ok_or(())),
+            Self::Unknown => Err(()),
         }
     }
 }
