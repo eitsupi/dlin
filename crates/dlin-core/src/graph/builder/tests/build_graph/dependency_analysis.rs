@@ -849,3 +849,142 @@ fn unlocked_hub_macros_require_matching_project_names() {
     // The conflicting slot is ignored because the lock supplies the installation name.
     assert!(report.project_gaps().is_empty());
 }
+
+/// Write `files` under a temporary directory and build the project at
+/// `root` with package macro resolution.
+fn build_with_packages(root: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, GraphBuild) {
+    let tmp = tempfile::tempdir().unwrap();
+    for (path, content) in files {
+        let path = tmp.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let root = tmp.path().join(root).canonicalize().unwrap();
+    let project = DbtProject::load(&root).unwrap();
+    let discovered = discover_files(&project.resolve_paths(&root)).unwrap();
+    let report = build_graph_report_with_macro_resolution(
+        &root,
+        &discovered,
+        &project.vars,
+        &project.macro_resolution(&root),
+    )
+    .unwrap();
+    (tmp, report)
+}
+
+#[test]
+fn root_override_of_a_context_function_leaves_package_macros_partial() {
+    let (_tmp, report) = build_with_packages(
+        ".",
+        &[
+            ("dbt_project.yml", r#"name: root"#),
+            ("package-lock.yml", r#"packages: [{name: pkg}]"#),
+            ("dbt_packages/pkg/dbt_project.yml", r#"name: pkg"#),
+            (
+                "dbt_packages/pkg/macros/read.sql",
+                r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#,
+            ),
+            (
+                "macros/ref.sql",
+                r#"{% macro ref(name) %}{{ return(builtins.ref('other')) }}{% endmacro %}"#,
+            ),
+            ("models/input.sql", r#"select 1"#),
+            ("models/other.sql", r#"select 2"#),
+            ("models/consumer.sql", r#"{{ pkg.read() }}"#),
+        ],
+    );
+    let graph = report.graph();
+    assert!(!has_edge(graph, "model.input", "model.consumer"));
+    assert_eq!(
+        analysis(graph, "model.consumer")["unresolved"][0]["type"],
+        "unresolved_call"
+    );
+}
+
+#[test]
+fn macro_named_like_a_package_leaves_the_namespace_partial() {
+    let (_tmp, report) = build_with_packages(
+        ".",
+        &[
+            ("dbt_project.yml", r#"name: root"#),
+            ("package-lock.yml", r#"packages: [{name: pkg}]"#),
+            ("dbt_packages/pkg/dbt_project.yml", r#"name: pkg"#),
+            (
+                "dbt_packages/pkg/macros/read.sql",
+                r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#,
+            ),
+            (
+                "macros/pkg.sql",
+                r#"{% macro pkg() %}{{ ref('other') }}{% endmacro %}"#,
+            ),
+            ("models/input.sql", r#"select 1"#),
+            ("models/other.sql", r#"select 2"#),
+            ("models/consumer.sql", r#"{{ pkg.read() }}"#),
+        ],
+    );
+    let graph = report.graph();
+    assert!(!has_edge(graph, "model.input", "model.consumer"));
+    assert!(!has_edge(graph, "model.other", "model.consumer"));
+    let reason = &analysis(graph, "model.consumer")["unresolved"][0];
+    assert_eq!(reason["type"], "package_macro_unavailable");
+    assert_eq!(reason["cause"], "namespace_shadowed");
+}
+
+#[test]
+fn local_packages_installed_as_copies_are_resolved() {
+    let shared = |name: &'static str| {
+        [
+            ("dbt_project.yml", format!("name: {name}")),
+            (
+                "macros/read.sql",
+                r#"{% macro read() %}{{ ref('input') }}{% endmacro %}"#.to_owned(),
+            ),
+        ]
+    };
+    let mut files: Vec<(String, String)> = vec![
+        ("project/dbt_project.yml".into(), r#"name: root"#.into()),
+        (
+            "project/packages.yml".into(),
+            "packages:\n  - local: ../shared\n  - local: ../renamed\n".into(),
+        ),
+        // The source of this package is gone; the lockfile names its copy.
+        (
+            "project/package-lock.yml".into(),
+            "packages:\n  - local: ../gone\n    name: orphan\n".into(),
+        ),
+        ("project/models/input.sql".into(), r#"select 1"#.into()),
+        (
+            "project/models/consumer.sql".into(),
+            r#"{{ shared.read() }} {{ orphan.read() }}"#.into(),
+        ),
+        (
+            "project/models/mismatch.sql".into(),
+            r#"{{ renamed.read() }}"#.into(),
+        ),
+    ];
+    for (dir, name) in [
+        ("shared", "shared"),
+        ("project/dbt_packages/shared", "shared"),
+        ("project/dbt_packages/orphan", "orphan"),
+        ("renamed", "renamed"),
+        // A stale copy that declares another name is not used.
+        ("project/dbt_packages/renamed", "other"),
+    ] {
+        for (path, content) in shared(name) {
+            files.push((format!("{dir}/{path}"), content));
+        }
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, content)| (path.as_str(), content.as_str()))
+        .collect();
+    let (_tmp, report) = build_with_packages("project", &files);
+    let graph = report.graph();
+    assert!(has_edge(graph, "model.input", "model.consumer"));
+    assert_eq!(analysis(graph, "model.consumer"), complete());
+    assert!(!has_edge(graph, "model.input", "model.mismatch"));
+    assert_eq!(
+        analysis(graph, "model.mismatch")["unresolved"][0]["cause"],
+        "incomplete_inventory"
+    );
+}

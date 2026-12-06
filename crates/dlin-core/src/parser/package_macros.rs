@@ -167,10 +167,18 @@ pub(crate) fn discover(
                     })
                 });
             let name = name.or_else(|| hub_slot.map(str::to_owned));
+            // dbt copies a local package when it cannot link it, so a local
+            // declaration can also be installed in the slot named after the
+            // package. The copy is used only if it declares that name.
+            let copied_slot = match (&local, &local_root) {
+                (Some(_), Some(path)) if path == &root || installed_roots.contains(path) => None,
+                (Some(_), _) => name.clone(),
+                (None, _) => None,
+            };
             let installed = match (&local, &local_root) {
-                (_, Some(path)) => installed_roots.get(path),
+                (_, Some(path)) if installed_roots.contains(path) => installed_roots.get(path),
                 (None, None) => name.as_ref().and_then(|name| entries.get(name)),
-                (Some(_), None) => None,
+                _ => copied_slot.as_ref().and_then(|slot| entries.get(slot)),
             };
             let Some(path) = installed else {
                 if report_failure && let Some(name) = name {
@@ -210,7 +218,10 @@ pub(crate) fn discover(
                 continue;
             };
             let owner = &project.name;
-            if let Some(slot) = hub_slot.filter(|slot| *slot != owner) {
+            if let Some(slot) = hub_slot
+                .or(copied_slot.as_deref())
+                .filter(|slot| *slot != owner)
+            {
                 if report_failure {
                     result
                         .entry(slot.to_owned())

@@ -302,6 +302,9 @@ pub enum PackageMacroFailure {
     IncompleteInventory,
     AmbiguousPackage,
     AmbiguousMacro,
+    /// A macro with the namespace's name may be selected instead of the
+    /// namespace, as dbt looks up macros before package namespaces.
+    NamespaceShadowed,
 }
 
 /// The type of a [`DependencyReason`], which is also its diagnostic code.

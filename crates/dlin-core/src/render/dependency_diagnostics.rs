@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::graph::dependency::{
     ConfigDiagnostic, ConfigDiagnosticLevel, DependencyFunction, DependencyReason,
-    NodeDependencyReason, ProjectGap, ProjectScope, SettingPath,
+    NodeDependencyReason, PackageMacroFailure, ProjectGap, ProjectScope, SettingPath,
 };
 use crate::graph::types::{LineageGraph, NodeType};
 
@@ -509,7 +509,17 @@ fn describe(reason: &NodeDependencyReason) -> (String, &'static str, &'static st
                 json!(cause).as_str().unwrap_or_default()
             ),
             MAY_OMIT_OR_ADD,
-            "check the installed package and its macro paths",
+            match cause {
+                // An unlocked package may just not be installed yet.
+                PackageMacroFailure::IncompleteInventory => {
+                    "run dbt deps if the package is not installed, \
+                     or check the installed package and its macro paths"
+                }
+                PackageMacroFailure::NamespaceShadowed => {
+                    "rename the macro that has the same name as the package"
+                }
+                _ => "check the installed package and its macro paths",
+            },
         ),
         R::UnresolvedCall { callee, .. } => (
             format!("the call {} could not be identified", quoted(callee)),

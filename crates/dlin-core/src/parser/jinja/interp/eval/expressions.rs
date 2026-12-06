@@ -503,16 +503,11 @@ impl<'a> Interp<'a> {
                 owner: None,
             }));
         }
-        // A flat macro can take precedence over a modeled helper such as
-        // is_incremental(). Stage-one package calls leave that lookup open.
-        // dbt context functions such as ref/source are bound to the consumer.
-        if let Some(owner) = &self.definition_owner
-            && matches!(
-                name,
-                "is_incremental" | "run_query" | "load_result" | "statement"
-            )
-            && self.library.may_shadow_builtin(owner, name)
-        {
+        // A macro of the package or the root project takes precedence over a
+        // context member, so a root project can override ref() or source().
+        // Unqualified macro lookups inside packages are not resolved, so
+        // leave the name unresolved instead of using the built-in.
+        if self.definition_owner.is_some() && self.flat_macro_may_exist(name) {
             return None;
         }
         let builtin = match name {
@@ -629,6 +624,16 @@ impl<'a> Interp<'a> {
         Some(AValue::Builtin(builtin))
     }
 
+    /// Whether an unqualified name can select a macro instead of a context
+    /// member or a package namespace: a macro of the root project, or of
+    /// the package that defines the running macro.
+    fn flat_macro_may_exist(&self, name: &str) -> bool {
+        match &self.definition_owner {
+            Some(owner) => self.library.may_shadow_builtin(owner, name),
+            None => self.library.get(name).is_some(),
+        }
+    }
+
     pub(super) fn eval_attribute_receiver(&mut self, st: &mut State, expr: &Expr) -> Ev<AValue> {
         if let ExprKind::Var(name) = &expr.kind {
             self.tick(Some(expr.span))?;
@@ -702,35 +707,50 @@ impl<'a> Interp<'a> {
             AValue::Builtin(Builtin::Config) if matches!(name, "get" | "require") => {
                 AValue::Builtin(Builtin::ConfigGet)
             }
-            AValue::MacroNamespace(namespace) => self
-                .library
-                .namespace_member(namespace, name)
-                .unwrap_or_else(|failure| {
-                    use crate::parser::jinja::interp::library::NamespaceFailure;
-                    let at = self.site(span);
-                    let namespace = namespace.to_string();
-                    let reason = match failure {
-                        NamespaceFailure::Unknown => DependencyReason::UnsupportedMacroNamespace {
-                            namespace,
-                            macro_name: name.to_owned(),
-                            at,
-                        },
-                        NamespaceFailure::MissingPackage => {
-                            DependencyReason::PackageNotInstalled { namespace, at }
-                        }
-                        NamespaceFailure::Unavailable(cause) => {
-                            DependencyReason::PackageMacroUnavailable {
-                                namespace,
-                                macro_name: name.to_owned(),
-                                cause,
-                                at,
-                            }
-                        }
-                    };
-                    AValue::Unknown(Causes::one(reason))
-                }),
+            AValue::MacroNamespace(namespace) => {
+                let shadowed = self.flat_macro_may_exist(namespace);
+                self.namespace_member_unless_shadowed(namespace, name, shadowed, span)
+            }
             AValue::Macro(_) | AValue::Builtin(_) => AValue::undefined(),
         }
+    }
+
+    fn namespace_member_unless_shadowed(
+        &self,
+        namespace: &str,
+        name: &str,
+        shadowed: bool,
+        span: Span,
+    ) -> AValue {
+        use crate::parser::jinja::interp::library::NamespaceFailure;
+        let member = if shadowed {
+            Err(NamespaceFailure::Unavailable(
+                crate::graph::dependency::PackageMacroFailure::NamespaceShadowed,
+            ))
+        } else {
+            self.library.namespace_member(namespace, name)
+        };
+        member.unwrap_or_else(|failure| {
+            let at = self.site(span);
+            let namespace = namespace.to_string();
+            let reason = match failure {
+                NamespaceFailure::Unknown => DependencyReason::UnsupportedMacroNamespace {
+                    namespace,
+                    macro_name: name.to_owned(),
+                    at,
+                },
+                NamespaceFailure::MissingPackage => {
+                    DependencyReason::PackageNotInstalled { namespace, at }
+                }
+                NamespaceFailure::Unavailable(cause) => DependencyReason::PackageMacroUnavailable {
+                    namespace,
+                    macro_name: name.to_owned(),
+                    cause,
+                    at,
+                },
+            };
+            AValue::Unknown(Causes::one(reason))
+        })
     }
 
     pub(super) fn get_item(&self, st: &State, object: &AValue, key: &AValue, span: Span) -> AValue {
