@@ -515,9 +515,6 @@ fn describe(reason: &NodeDependencyReason) -> (String, &'static str, &'static st
                     "run dbt deps if the package is not installed, \
                      or check the installed package and its macro paths"
                 }
-                PackageMacroFailure::NamespaceShadowed => {
-                    "rename the macro that has the same name as the package"
-                }
                 _ => "check the installed package and its macro paths",
             },
         ),

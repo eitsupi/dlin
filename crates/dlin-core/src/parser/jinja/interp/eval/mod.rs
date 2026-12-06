@@ -177,7 +177,6 @@ pub(crate) struct Interp<'a> {
     pub(crate) incremental: bool,
     pub(crate) steps: u64,
     depth: usize,
-    definition_owner: Option<Arc<str>>,
     var_frames: Vec<var_template::VarFrame>,
     var_template_tokens: usize,
     /// The location captured before unwinding a var() template on budget exhaustion.
@@ -210,7 +209,6 @@ impl<'a> Interp<'a> {
             incremental: false,
             steps: 0,
             depth: 0,
-            definition_owner: None,
             var_frames: Vec::new(),
             var_template_tokens: 0,
             budget_site: None,

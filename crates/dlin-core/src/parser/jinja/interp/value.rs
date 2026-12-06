@@ -63,7 +63,6 @@ pub(crate) type HeapId = u32;
 pub(crate) struct MacroRef {
     pub(crate) def: Arc<MacroDef>,
     pub(crate) closure: Closure,
-    pub(crate) owner: Option<Arc<str>>,
 }
 
 /// What a macro's body can see besides its arguments.

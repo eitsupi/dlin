@@ -647,7 +647,9 @@ fn installed_macros_resolve_by_owner_and_keep_the_consumer_context() {
     assert!(has_edge(graph, "source.raw.events", "model.consumer"));
     assert!(!has_edge(graph, "model.wrong", "model.consumer"));
     assert_eq!(analysis(graph, "model.consumer"), complete());
-    assert!(!has_edge(graph, "model.wrong", "model.partial"));
+    // Unqualified calls inside a package macro are looked up from the
+    // rendered node, so alpha.opaque() reaches the root project's hidden().
+    assert!(has_edge(graph, "model.wrong", "model.partial"));
     assert!(!has_edge(graph, "model.input", "model.partial"));
     let partial = analysis(graph, "model.partial");
     let types: std::collections::BTreeSet<_> = partial["unresolved"]
@@ -658,12 +660,7 @@ fn installed_macros_resolve_by_owner_and_keep_the_consumer_context() {
         .collect();
     assert_eq!(
         types,
-        [
-            "unresolved_call",
-            "unsupported_macro_namespace",
-            "unsupported_ref_package"
-        ]
-        .into()
+        ["unsupported_macro_namespace", "unsupported_ref_package"].into()
     );
 
     write(
@@ -873,7 +870,7 @@ fn build_with_packages(root: &str, files: &[(&str, &str)]) -> (tempfile::TempDir
 }
 
 #[test]
-fn root_override_of_a_context_function_leaves_package_macros_partial() {
+fn root_override_of_a_context_function_applies_inside_package_macros() {
     let (_tmp, report) = build_with_packages(
         ".",
         &[
@@ -895,14 +892,12 @@ fn root_override_of_a_context_function_leaves_package_macros_partial() {
     );
     let graph = report.graph();
     assert!(!has_edge(graph, "model.input", "model.consumer"));
-    assert_eq!(
-        analysis(graph, "model.consumer")["unresolved"][0]["type"],
-        "unresolved_call"
-    );
+    assert!(has_edge(graph, "model.other", "model.consumer"));
+    assert_eq!(analysis(graph, "model.consumer"), complete());
 }
 
 #[test]
-fn macro_named_like_a_package_leaves_the_namespace_partial() {
+fn package_namespace_takes_precedence_over_a_macro_of_the_same_name() {
     let (_tmp, report) = build_with_packages(
         ".",
         &[
@@ -923,11 +918,9 @@ fn macro_named_like_a_package_leaves_the_namespace_partial() {
         ],
     );
     let graph = report.graph();
-    assert!(!has_edge(graph, "model.input", "model.consumer"));
+    assert!(has_edge(graph, "model.input", "model.consumer"));
     assert!(!has_edge(graph, "model.other", "model.consumer"));
-    let reason = &analysis(graph, "model.consumer")["unresolved"][0];
-    assert_eq!(reason["type"], "package_macro_unavailable");
-    assert_eq!(reason["cause"], "namespace_shadowed");
+    assert_eq!(analysis(graph, "model.consumer"), complete());
 }
 
 #[test]

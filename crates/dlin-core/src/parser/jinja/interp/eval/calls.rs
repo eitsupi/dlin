@@ -256,9 +256,7 @@ impl<'a> Interp<'a> {
             self.root_scopes = st.scopes.clone();
         }
         self.depth += 1;
-        let previous = std::mem::replace(&mut self.definition_owner, target.owner.clone());
         let result = self.invoke_inner(st, &target, args, kwargs, caller);
-        self.definition_owner = previous;
         self.depth -= 1;
         if entering {
             self.root_call = None;

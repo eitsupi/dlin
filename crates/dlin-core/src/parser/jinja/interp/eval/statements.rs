@@ -159,7 +159,6 @@ impl<'a> Interp<'a> {
             Stmt::Macro(def) => {
                 let value = AValue::Macro(MacroRef {
                     def: def.clone(),
-                    owner: self.definition_owner.clone(),
                     closure: self.closure_here(st, &def.names),
                 });
                 st.assign(def.name.clone(), value);
@@ -167,7 +166,6 @@ impl<'a> Interp<'a> {
             Stmt::CallBlock { call, caller } => {
                 let caller = AValue::Macro(MacroRef {
                     def: caller.clone(),
-                    owner: self.definition_owner.clone(),
                     closure: self.closure_here(st, &caller.names),
                 });
                 let value = self.eval_call(st, call, Some(caller))?;

@@ -494,21 +494,14 @@ impl<'a> Interp<'a> {
 
     /// A name that is not bound in the template.
     pub(super) fn global(&self, name: &str, span: Span) -> Option<AValue> {
-        if self.definition_owner.is_none()
-            && let Some(def) = self.library.get(name)
-        {
+        // Unqualified names are looked up from the node being rendered, also
+        // inside a package macro, as dbt does: the root project's macros
+        // (including overrides of ref() or source()), then context members.
+        if let Some(def) = self.library.get(name) {
             return Some(AValue::Macro(MacroRef {
                 def: def.clone(),
                 closure: Closure::Project,
-                owner: None,
             }));
-        }
-        // A macro of the package or the root project takes precedence over a
-        // context member, so a root project can override ref() or source().
-        // Unqualified macro lookups inside packages are not resolved, so
-        // leave the name unresolved instead of using the built-in.
-        if self.definition_owner.is_some() && self.flat_macro_may_exist(name) {
-            return None;
         }
         let builtin = match name {
             "ref" => Builtin::Ref,
@@ -624,16 +617,6 @@ impl<'a> Interp<'a> {
         Some(AValue::Builtin(builtin))
     }
 
-    /// Whether an unqualified name can select a macro instead of a context
-    /// member or a package namespace: a macro of the root project, or of
-    /// the package that defines the running macro.
-    fn flat_macro_may_exist(&self, name: &str) -> bool {
-        match &self.definition_owner {
-            Some(owner) => self.library.may_shadow_builtin(owner, name),
-            None => self.library.get(name).is_some(),
-        }
-    }
-
     pub(super) fn eval_attribute_receiver(&mut self, st: &mut State, expr: &Expr) -> Ev<AValue> {
         if let ExprKind::Var(name) = &expr.kind {
             self.tick(Some(expr.span))?;
@@ -707,29 +690,14 @@ impl<'a> Interp<'a> {
             AValue::Builtin(Builtin::Config) if matches!(name, "get" | "require") => {
                 AValue::Builtin(Builtin::ConfigGet)
             }
-            AValue::MacroNamespace(namespace) => {
-                let shadowed = self.flat_macro_may_exist(namespace);
-                self.namespace_member_unless_shadowed(namespace, name, shadowed, span)
-            }
+            AValue::MacroNamespace(namespace) => self.namespace_member(namespace, name, span),
             AValue::Macro(_) | AValue::Builtin(_) => AValue::undefined(),
         }
     }
 
-    fn namespace_member_unless_shadowed(
-        &self,
-        namespace: &str,
-        name: &str,
-        shadowed: bool,
-        span: Span,
-    ) -> AValue {
+    fn namespace_member(&self, namespace: &str, name: &str, span: Span) -> AValue {
         use crate::parser::jinja::interp::library::NamespaceFailure;
-        let member = if shadowed {
-            Err(NamespaceFailure::Unavailable(
-                crate::graph::dependency::PackageMacroFailure::NamespaceShadowed,
-            ))
-        } else {
-            self.library.namespace_member(namespace, name)
-        };
+        let member = self.library.namespace_member(namespace, name);
         member.unwrap_or_else(|failure| {
             let at = self.site(span);
             let namespace = namespace.to_string();

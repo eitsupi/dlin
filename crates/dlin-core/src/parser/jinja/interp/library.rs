@@ -98,13 +98,11 @@ impl MacroLibrary {
         name: &str,
     ) -> Result<AValue, NamespaceFailure> {
         use NamespaceFailure::{MissingPackage, Unavailable, Unknown};
-        let (library, owner) = match self.packages.get(namespace).filter(|_| namespace != "dbt") {
+        let library = match self.packages.get(namespace).filter(|_| namespace != "dbt") {
             Some(PackageLibrary::Installed(library)) if library.inventory_incomplete => {
                 return Err(Unavailable(PackageMacroFailure::IncompleteInventory));
             }
-            Some(PackageLibrary::Installed(library)) => {
-                (library.as_ref(), Some(Arc::from(namespace)))
-            }
+            Some(PackageLibrary::Installed(library)) => library.as_ref(),
             Some(PackageLibrary::Missing) => return Err(MissingPackage),
             Some(PackageLibrary::Incomplete) => {
                 return Err(Unavailable(PackageMacroFailure::IncompleteInventory));
@@ -112,7 +110,7 @@ impl MacroLibrary {
             Some(PackageLibrary::Ambiguous) => {
                 return Err(Unavailable(PackageMacroFailure::AmbiguousPackage));
             }
-            None if self.is_root(namespace) && !self.duplicates.contains(name) => (self, None),
+            None if self.is_root(namespace) && !self.duplicates.contains(name) => self,
             None => return Err(Unknown),
         };
         if library.duplicates.contains(name) {
@@ -124,7 +122,6 @@ impl MacroLibrary {
                 AValue::Macro(MacroRef {
                     def: def.clone(),
                     closure: Closure::Project,
-                    owner,
                 })
             })
             .ok_or(if self.is_root(namespace) {
@@ -164,11 +161,6 @@ impl MacroLibrary {
         }
         self.namespace_member(namespace, &format!("default__{name}"))
             .ok()
-    }
-
-    pub(super) fn may_shadow_builtin(&self, owner: &str, name: &str) -> bool {
-        self.macros.contains_key(name)
-            || matches!(self.packages.get(owner), Some(PackageLibrary::Installed(library)) if library.macros.contains_key(name))
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<MacroDef>> {
