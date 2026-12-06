@@ -127,10 +127,14 @@ fn write_exploration<W: Write>(report: &ImpactReport, w: &mut W) -> io::Result<(
         let mut nodes = Vec::new();
         let mut skipped = 0usize;
         let mut scopes = Vec::new();
+        let mut missing_packages = Vec::new();
         for gap in exploration.gaps() {
             match gap {
                 ExplorationGap::UnresolvedDependencies { unique_id, .. } => nodes.push(unique_id),
                 ExplorationGap::InputSkipped { .. } => skipped += 1,
+                ExplorationGap::PackageNotInstalled { package } => {
+                    missing_packages.push(package.as_str())
+                }
                 ExplorationGap::NotAssessed { scope } => scopes.push(
                     serde_json::to_value(scope)
                         .ok()
@@ -148,6 +152,9 @@ fn write_exploration<W: Write>(report: &ImpactReport, w: &mut W) -> io::Result<(
         }
         if skipped > 0 {
             parts.push(format!("{skipped} skipped input(s)"));
+        }
+        if !missing_packages.is_empty() {
+            parts.push(format!("missing packages: {}", missing_packages.join(", ")));
         }
         if !scopes.is_empty() {
             parts.push(format!("not assessed: {}", scopes.join(", ")));

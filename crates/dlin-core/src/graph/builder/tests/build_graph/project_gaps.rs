@@ -252,7 +252,7 @@ fn macro_library_reports_unreadable_and_unparseable_macros() {
         ..Default::default()
     };
     let mut skipped = Vec::new();
-    let library = super::super::super::load_macro_library(&files, &mut skipped);
+    let library = super::super::super::load_macro_library(&files, &mut skipped, 0);
     assert!(library.get("good").is_some());
     let found: Vec<_> = skipped
         .iter()

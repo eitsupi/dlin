@@ -90,7 +90,8 @@ pub(super) fn warn_upstream_exploration(exploration: Option<&graph::exploration:
                     name(serde_json::json!(scope))
                 );
             }
-            ExplorationGap::UnresolvedDependencies { depth: None, .. } => {}
+            ExplorationGap::UnresolvedDependencies { depth: None, .. }
+            | ExplorationGap::PackageNotInstalled { .. } => {}
         }
     }
 }
@@ -232,7 +233,7 @@ fn build_dag_quietly(
                 project_dir,
                 &files,
                 &project.vars,
-                &project.macro_resolution(),
+                &project.macro_resolution(project_dir),
             )?;
             Ok(DagBuild {
                 build,

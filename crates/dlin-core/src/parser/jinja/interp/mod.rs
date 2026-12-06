@@ -21,7 +21,7 @@ mod value;
 
 #[allow(unused_imports)]
 pub(crate) use eval::{Decision, DecisionOutcome};
-pub(crate) use library::MacroLibrary;
+pub(crate) use library::{MacroLibrary, PackageLibrary};
 
 use crate::graph::dependency::{
     AnalysisLimit, DependencyReason, ExtractedDependencyReason, ExtractionSite,

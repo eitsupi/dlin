@@ -250,9 +250,10 @@ impl DbtProject {
     }
 
     /// Return the settings used to resolve project macro namespaces and dispatch.
-    pub fn macro_resolution(&self) -> MacroResolution {
+    pub fn macro_resolution(&self, project_dir: &Path) -> MacroResolution {
         MacroResolution {
             root_namespace: self.name.clone(),
+            install_dir: self.package_install_dir(project_dir),
             dispatch_overrides: DispatchOverrides::from_project(&self.dispatch),
         }
     }
@@ -469,6 +470,7 @@ pub struct ResolvedPaths {
 #[derive(Debug, Clone)]
 pub struct MacroResolution {
     pub(crate) root_namespace: String,
+    pub(crate) install_dir: Option<PathBuf>,
     pub(crate) dispatch_overrides: DispatchOverrides,
 }
 

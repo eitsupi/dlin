@@ -149,6 +149,12 @@ impl DependencyDiagnostics {
             .map(|diagnostic| self.config_diagnostic(diagnostic))
             .collect();
         out.extend(self.summary());
+        out.extend(
+            self.project_gaps
+                .iter()
+                .filter(|gap| matches!(gap, ProjectGap::PackageNotInstalled { .. }))
+                .map(gap_diagnostic),
+        );
         out
     }
 
@@ -487,6 +493,24 @@ fn describe(reason: &NodeDependencyReason) -> (String, &'static str, &'static st
             "check that the macro and the macros it calls read no ref() or source(), \
              and that no argument, branch or dispatch inside it selects a dependency",
         ),
+        R::PackageNotInstalled { namespace, .. } => (
+            format!("declared package '{namespace}' is not installed"),
+            MAY_OMIT_OR_ADD,
+            "run dbt deps",
+        ),
+        R::PackageMacroUnavailable {
+            namespace,
+            macro_name,
+            cause,
+            ..
+        } => (
+            format!(
+                "cannot resolve {namespace}.{macro_name}() ({})",
+                json!(cause).as_str().unwrap_or_default()
+            ),
+            MAY_OMIT_OR_ADD,
+            "check the installed package and its macro paths",
+        ),
         R::UnresolvedCall { callee, .. } => (
             format!("the call {} could not be identified", quoted(callee)),
             MAY_OMIT_OR_ADD,
@@ -657,6 +681,12 @@ fn gap_diagnostic(gap: &ProjectGap) -> Diagnostic {
                 Some("fix or remove the input".to_string()),
             )
         }
+        ProjectGap::PackageNotInstalled { package } => (
+            Level::Warning,
+            format!("declared package '{package}' is not installed"),
+            "dependencies through the package may be missing",
+            Some("run dbt deps".to_string()),
+        ),
         ProjectGap::NotAssessed { scope } => (
             Level::Info,
             format!(

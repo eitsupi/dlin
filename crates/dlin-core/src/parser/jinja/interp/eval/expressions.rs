@@ -494,11 +494,26 @@ impl<'a> Interp<'a> {
 
     /// A name that is not bound in the template.
     pub(super) fn global(&self, name: &str, span: Span) -> Option<AValue> {
-        if let Some(def) = self.library.get(name) {
+        if self.definition_owner.is_none()
+            && let Some(def) = self.library.get(name)
+        {
             return Some(AValue::Macro(MacroRef {
                 def: def.clone(),
                 closure: Closure::Project,
+                owner: None,
             }));
+        }
+        // A flat macro can take precedence over a modeled helper such as
+        // is_incremental(). Stage-one package calls leave that lookup open.
+        // dbt context functions such as ref/source are bound to the consumer.
+        if let Some(owner) = &self.definition_owner
+            && matches!(
+                name,
+                "is_incremental" | "run_query" | "load_result" | "statement"
+            )
+            && self.library.may_shadow_builtin(owner, name)
+        {
+            return None;
         }
         let builtin = match name {
             "ref" => Builtin::Ref,
@@ -620,7 +635,15 @@ impl<'a> Interp<'a> {
             return Ok(st
                 .lookup(name)
                 .cloned()
-                .or_else(|| self.global(name, expr.span))
+                .or_else(|| {
+                    if self.library.packages.contains_key(name.as_ref())
+                        || self.library.is_root(name)
+                    {
+                        Some(AValue::MacroNamespace(name.clone()))
+                    } else {
+                        self.global(name, expr.span)
+                    }
+                })
                 .unwrap_or_else(|| AValue::MacroNamespace(name.clone())));
         }
         self.eval(st, expr)
@@ -682,12 +705,29 @@ impl<'a> Interp<'a> {
             AValue::MacroNamespace(namespace) => self
                 .library
                 .namespace_member(namespace, name)
-                .unwrap_or_else(|| {
-                    AValue::Unknown(Causes::one(DependencyReason::UnsupportedMacroNamespace {
-                        namespace: namespace.to_string(),
-                        macro_name: name.to_owned(),
-                        at: self.site(span),
-                    }))
+                .unwrap_or_else(|failure| {
+                    use crate::parser::jinja::interp::library::NamespaceFailure;
+                    let at = self.site(span);
+                    let namespace = namespace.to_string();
+                    let reason = match failure {
+                        NamespaceFailure::Unknown => DependencyReason::UnsupportedMacroNamespace {
+                            namespace,
+                            macro_name: name.to_owned(),
+                            at,
+                        },
+                        NamespaceFailure::MissingPackage => {
+                            DependencyReason::PackageNotInstalled { namespace, at }
+                        }
+                        NamespaceFailure::Unavailable(cause) => {
+                            DependencyReason::PackageMacroUnavailable {
+                                namespace,
+                                macro_name: name.to_owned(),
+                                cause,
+                                at,
+                            }
+                        }
+                    };
+                    AValue::Unknown(Causes::one(reason))
                 }),
             AValue::Macro(_) | AValue::Builtin(_) => AValue::undefined(),
         }
