@@ -6,6 +6,7 @@
 //! changes show up. Every AST variant is matched explicitly so that a new
 //! variant fails to compile instead of being ignored.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use minijinja::machinery::{Token, ast};
@@ -24,7 +25,8 @@ pub(crate) struct ParseFailure {
 
 /// Parse a template and convert it to IR.
 pub(crate) fn parse_template(source: &str, id: SourceId) -> Result<Template, ParseFailure> {
-    parse_with_offsets(source, id, OffsetMap::default())
+    let source = normalize_tag_whitespace(source).map_err(ParseFailure::from)?;
+    parse_dbt_syntax(&source, id, BlockSet::Template)
 }
 
 pub(super) enum VarTemplateParseError {
@@ -43,8 +45,9 @@ pub(super) fn parse_var_template(
     if source.len() > MAX_BYTES {
         return Err(VarTemplateParseError::Budget);
     }
+    let source = normalize_tag_whitespace(source).map_err(|_| VarTemplateParseError::Budget)?;
     let mut token_count = 0;
-    for token in minijinja::machinery::tokenize(source, false, SyntaxConfig::default()) {
+    for token in minijinja::machinery::tokenize(&source, false, SyntaxConfig::default()) {
         if token_count == available_tokens {
             return Err(VarTemplateParseError::Budget);
         }
@@ -55,24 +58,56 @@ pub(super) fn parse_var_template(
         })?;
         token_count += 1;
     }
-    let template =
-        parse_template(source, SourceId::VarTemplate).map_err(VarTemplateParseError::Syntax)?;
+    let template = parse_dbt_syntax(&source, SourceId::VarTemplate, BlockSet::Template)
+        .map_err(VarTemplateParseError::Syntax)?;
     Ok((template, token_count))
 }
 
 /// Parse a macro file and convert it to IR.
 ///
-/// A macro file may also define generic tests with dbt's
-/// `{% test name(args) %}...{% endtest %}` block, which defines the macro
-/// `test_name`, as dbt Fusion parses it. minijinja does not know the block,
-/// so its tags are rewritten to `{% macro test_name(args) %}` and
-/// `{% endmacro %}` before parsing. Only the tags the tokenizer reads are
-/// rewritten, not text in comments, raw blocks or strings. Spans are mapped
-/// back to the file as written.
+/// Besides macros, a macro file may hold dbt's other definition blocks,
+/// which dbt Fusion parses as macros:
+///
+/// - `{% test name(args) %}...{% endtest %}` defines the generic test macro
+///   `test_name`.
+/// - `{% materialization name, adapter='x' %}...{% endmaterialization %}`
+///   defines `materialization_name_x` (`default` when no adapter is given),
+///   a macro without parameters.
 pub(crate) fn parse_macro_file(source: &str, id: SourceId) -> Result<Template, ParseFailure> {
-    match rewrite_test_blocks(source) {
-        Some((rewritten, offsets)) => parse_with_offsets(&rewritten, id, offsets),
-        None => parse_template(source, id),
+    let source = normalize_tag_whitespace(source).map_err(ParseFailure::from)?;
+    parse_dbt_syntax(&source, id, BlockSet::MacroFile)
+}
+
+/// Which dbt blocks a source may define.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockSet {
+    Template,
+    MacroFile,
+}
+
+/// The function a `{% do %}` tag's expressions are wrapped in when the
+/// source is rewritten. dbt Fusion accepts any expression in the tag
+/// (`{% do log(x) if cond %}`), minijinja only a call; the converter
+/// unwraps the call again.
+const DO_EXPR: &str = "__dlin_do_expr";
+
+/// Parse a source with the syntax dbt Fusion accepts and minijinja does not.
+///
+/// The source is parsed as written first. Only when that fails are the tags
+/// of dbt's blocks and of `do` rewritten to syntax minijinja knows (see
+/// [`rewrite_tags`]), and the result parsed instead.
+fn parse_dbt_syntax(
+    source: &str,
+    id: SourceId,
+    blocks: BlockSet,
+) -> Result<Template, ParseFailure> {
+    let error = match parse_with_offsets(source, id, OffsetMap::default(), false) {
+        Ok(template) => return Ok(template),
+        Err(error) => error,
+    };
+    match rewrite_tags(source, blocks) {
+        Some((rewritten, offsets)) => parse_with_offsets(&rewritten, id, offsets, true),
+        None => Err(error),
     }
 }
 
@@ -80,6 +115,7 @@ fn parse_with_offsets(
     source: &str,
     id: SourceId,
     offsets: OffsetMap,
+    wrapped_do: bool,
 ) -> Result<Template, ParseFailure> {
     let stmt = minijinja::machinery::parse(source, "<template>", SyntaxConfig::default()).map_err(
         |error| ParseFailure {
@@ -89,6 +125,7 @@ fn parse_with_offsets(
     let converter = Converter {
         source: id,
         offsets,
+        wrapped_do,
     };
     let body = match &stmt {
         ast::Stmt::Template(template) => converter.stmts(&template.children),
@@ -97,28 +134,235 @@ fn parse_with_offsets(
     Ok(Template { body })
 }
 
-/// Rewrite the tags of dbt's `test` blocks to those of macros, returning the
-/// rewritten source and how to map its offsets back. `None` when the source
-/// has no such tag or cannot be tokenized; parsing it as written then
-/// reports any error.
-fn rewrite_test_blocks(source: &str) -> Option<(String, OffsetMap)> {
+fn is_unicode_space(c: char) -> bool {
+    !c.is_ascii() && c.is_whitespace()
+}
+
+/// The work [`normalize_tag_whitespace`] did not finish within its budget.
+#[derive(Debug)]
+struct NormalizeBudget {
+    /// 1-based line of the whitespace it stopped at.
+    line: u32,
+}
+
+impl From<NormalizeBudget> for ParseFailure {
+    fn from(budget: NormalizeBudget) -> Self {
+        ParseFailure {
+            line: Some(budget.line),
+        }
+    }
+}
+
+/// Replace the non-ASCII whitespace between the tokens of tags with ASCII
+/// spaces of the same byte length, so offsets and lines do not change.
+///
+/// dbt Fusion's lexer skips any Unicode whitespace between the tokens of a
+/// tag (`{{<NBSP>relation }}`); minijinja's skips ASCII whitespace only and
+/// fails on the character. Each failure the tokenizer reports at such a
+/// character inside a tag is replaced, together with the whitespace after
+/// it up to the next token, so text outside tags and in strings, which the
+/// tokenizer never fails on, is kept. Both recognize the
+/// delimiters of raw blocks with ASCII whitespace only, so a replacement
+/// that would make a tag open a raw block is not made, and the source fails
+/// to parse as it does in dbt Fusion.
+///
+/// After a replacement, tokenizing resumes at the start of the tag that
+/// failed, where the tokenizer is at the top level of the template again.
+/// The bytes tokenized in all are bounded in proportion to the source, and
+/// a source that needs more is reported as not analysed rather than taking
+/// quadratic time.
+fn normalize_tag_whitespace(source: &str) -> Result<Cow<'_, str>, NormalizeBudget> {
+    if !source.chars().any(is_unicode_space) {
+        return Ok(Cow::Borrowed(source));
+    }
+    let budget = source.len().saturating_mul(8).saturating_add(1024);
+    let mut spent = 0usize;
+    let mut text = source.to_string();
+    let mut resume = 0usize;
+    // Whether the tag at a start offset reads as a raw tag. Replacing its
+    // whitespace does not change that, so it is decided once per tag.
+    let mut raw_tag: Option<(usize, bool)> = None;
+    loop {
+        let mut open = None;
+        let mut failure = None;
+        for token in minijinja::machinery::tokenize(&text[resume..], false, SyntaxConfig::default())
+        {
+            match token {
+                Ok((Token::BlockStart | Token::VariableStart, span)) => {
+                    open = Some(resume + span.start_offset as usize);
+                }
+                Ok((Token::BlockEnd | Token::VariableEnd, _)) => open = None,
+                Ok(_) => {}
+                Err(error) => {
+                    failure = error.range().map(|range| resume + range.start);
+                    break;
+                }
+            }
+        }
+        // Only a failure inside a tag at a Unicode space is recovered.
+        let (Some(at), Some(tag)) = (failure, open) else {
+            break;
+        };
+        let Some(c) = text.get(at..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        if !is_unicode_space(c) {
+            break;
+        }
+        let is_raw = match raw_tag {
+            Some((start, is_raw)) if start == tag => is_raw,
+            _ => {
+                let is_raw = is_raw_tag(&text[tag..]);
+                raw_tag = Some((tag, is_raw));
+                is_raw
+            }
+        };
+        if is_raw {
+            break;
+        }
+        spent = spent.saturating_add(at - resume + 1);
+        if spent > budget {
+            let line = text[..at].matches('\n').count() + 1;
+            return Err(NormalizeBudget {
+                line: u32::try_from(line).unwrap_or(u32::MAX),
+            });
+        }
+        // The whitespace between two tokens is replaced in one round; ASCII
+        // whitespace, including newlines, stays as written.
+        let run: usize = text[at..]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(char::len_utf8)
+            .sum();
+        let replaced: String = text[at..at + run]
+            .chars()
+            .flat_map(|c| {
+                let width = if c.is_ascii() { 0 } else { c.len_utf8() };
+                std::iter::repeat_n(' ', width).chain(c.is_ascii().then_some(c))
+            })
+            .collect();
+        text.replace_range(at..at + run, &replaced);
+        resume = tag;
+    }
+    Ok(Cow::Owned(text))
+}
+
+/// Whether `tag`, which starts at the opening of a tag, reads as
+/// `{% raw %}` once its whitespace is ASCII. A failure inside such a tag is
+/// at its whitespace, which is not replaced.
+fn is_raw_tag(tag: &str) -> bool {
+    let is_space = |c: char| c.is_whitespace();
+    let Some(rest) = tag.strip_prefix("{%") else {
+        return false;
+    };
+    let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
+    let Some(rest) = rest.trim_start_matches(is_space).strip_prefix("raw") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(is_space);
+    let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
+    rest.starts_with("%}")
+}
+
+type Tokens<'s> = [(Token<'s>, minijinja::machinery::Span)];
+
+/// A block whose closing tag must match its opening one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Macro,
+    Call,
+    Test,
+    Materialization,
+}
+
+/// Rewrite tags dbt Fusion accepts and minijinja does not, returning the
+/// rewritten source and how to map its offsets back:
+///
+/// - a `do` tag's expressions are wrapped in a call to [`DO_EXPR`];
+/// - in a macro file, the tags of `test` and `materialization` blocks become
+///   those of macros.
+///
+/// Only the tags the tokenizer reads are rewritten, not text in comments,
+/// raw blocks or strings, and lines do not move. A tag that dbt Fusion
+/// would reject is left as written, so the source still fails to parse.
+/// `None` when nothing is rewritten.
+fn rewrite_tags(source: &str, blocks: BlockSet) -> Option<(String, OffsetMap)> {
     let tokens = minijinja::machinery::tokenize(source, false, SyntaxConfig::default())
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    let mut replacements: Vec<(minijinja::machinery::Span, String)> = Vec::new();
+    let mut replacements: Vec<(std::ops::Range<u32>, String)> = Vec::new();
+    let mut open: Vec<Block> = Vec::new();
+    let macro_file = blocks == BlockSet::MacroFile;
     for (index, (token, _)) in tokens.iter().enumerate() {
         if !matches!(token, Token::BlockStart) {
             continue;
         }
-        match tokens.get(index + 1) {
-            Some((Token::Ident("test"), keyword)) => {
+        let Some((Token::Ident(keyword), keyword_span)) = tokens.get(index + 1) else {
+            continue;
+        };
+        let keyword_range = keyword_span.start_offset..keyword_span.end_offset;
+        let end = block_end(&tokens, index + 2)?;
+        let closes = |block: Block, open: &mut Vec<Block>| open.pop() == Some(block);
+        match *keyword {
+            "do" => {
+                if !is_do_expression(&tokens[index + 2..end]) {
+                    return None;
+                }
+                // The whitespace after the keyword is replaced too, so the
+                // first expression starts right after the inserted `(`. Its
+                // newlines are kept before the `(` so that the expression and
+                // what follows stay on their lines.
+                let first = tokens[index + 2].1.start_offset;
+                let space = &source[keyword_range.end as usize..first as usize];
+                let newlines = "\n".repeat(space.matches('\n').count());
+                replacements.push((
+                    keyword_range.start..first,
+                    format!("do{newlines} {DO_EXPR}("),
+                ));
+                let at = tokens[end].1.start_offset;
+                replacements.push((at..at, ")".to_string()));
+            }
+            "macro" => open.push(Block::Macro),
+            "call" => open.push(Block::Call),
+            "endmacro" if !closes(Block::Macro, &mut open) => return None,
+            "endcall" if !closes(Block::Call, &mut open) => return None,
+            "test" if macro_file => {
+                open.push(Block::Test);
                 if let Some((Token::Ident(name), name_span)) = tokens.get(index + 2) {
-                    replacements.push((*keyword, "macro".to_string()));
-                    replacements.push((*name_span, format!("test_{name}")));
+                    replacements.push((keyword_range, "macro".to_string()));
+                    replacements.push((
+                        name_span.start_offset..name_span.end_offset,
+                        format!("test_{name}"),
+                    ));
                 }
             }
-            Some((Token::Ident("endtest"), keyword)) => {
-                replacements.push((*keyword, "endmacro".to_string()));
+            "materialization" if macro_file => {
+                open.push(Block::Materialization);
+                let Some((Token::Ident(name), _)) = tokens.get(index + 2) else {
+                    return None;
+                };
+                let adapter = materialization_adapter(source, &tokens[index + 3..end])?;
+                // The tag's arguments are dropped; the newlines in them are
+                // kept so that lines do not move.
+                let last = tokens[end - 1].1.end_offset;
+                let replaced = &source[keyword_span.start_offset as usize..last as usize];
+                let newlines = "\n".repeat(replaced.matches('\n').count());
+                replacements.push((
+                    keyword_span.start_offset..last,
+                    format!("macro materialization_{name}_{adapter}(){newlines}"),
+                ));
+            }
+            "endtest" if macro_file => {
+                if !closes(Block::Test, &mut open) {
+                    return None;
+                }
+                replacements.push((keyword_range, "endmacro".to_string()));
+            }
+            "endmaterialization" if macro_file => {
+                if !closes(Block::Materialization, &mut open) {
+                    return None;
+                }
+                replacements.push((keyword_range, "endmacro".to_string()));
             }
             _ => {}
         }
@@ -130,14 +374,14 @@ fn rewrite_test_blocks(source: &str) -> Option<(String, OffsetMap)> {
     let mut rewritten = String::with_capacity(source.len() + 16 * replacements.len());
     let mut offsets = OffsetMap::default();
     let mut copied = 0;
-    for (span, replacement) in replacements {
-        let (start, end) = (span.start_offset as usize, span.end_offset as usize);
+    for (range, replacement) in replacements {
+        let (start, end) = (range.start as usize, range.end as usize);
         rewritten.push_str(&source[copied..start]);
         let rewritten_start = rewritten.len();
         rewritten.push_str(&replacement);
         offsets.edits.push(Edit {
             rewritten: to_u32(rewritten_start)..to_u32(rewritten.len()),
-            original: span.start_offset..span.end_offset,
+            original: range,
         });
         copied = end;
     }
@@ -145,12 +389,120 @@ fn rewrite_test_blocks(source: &str) -> Option<(String, OffsetMap)> {
     Some((rewritten, offsets))
 }
 
+/// The index of the first block end at or after `from`.
+fn block_end(tokens: &Tokens<'_>, from: usize) -> Option<usize> {
+    (from..tokens.len()).find(|&i| matches!(tokens[i].0, Token::BlockEnd))
+}
+
+/// Whether the tokens of a `do` tag after the keyword are what dbt Fusion
+/// reads there: one expression or several separated by commas, without a
+/// trailing comma. Assignments and argument splats, which a call would
+/// accept, are not expressions.
+fn is_do_expression(tokens: &Tokens<'_>) -> bool {
+    let mut depth = 0usize;
+    let mut expecting = true;
+    for (token, _) in tokens {
+        match token {
+            Token::ParenOpen | Token::BracketOpen | Token::BraceOpen => depth += 1,
+            Token::ParenClose | Token::BracketClose | Token::BraceClose => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth > 0 => {}
+            Token::Comma => {
+                if expecting {
+                    return false;
+                }
+                expecting = true;
+                continue;
+            }
+            Token::Assign => return false,
+            Token::Mul | Token::Pow if expecting => return false,
+            _ => {}
+        }
+        expecting = false;
+    }
+    !expecting
+}
+
+/// The adapter of a materialization tag, read from the tokens after its
+/// name as dbt Fusion reads them: comma-separated `default`,
+/// `adapter='x'` (the last one wins) and `supported_languages=<expr>`.
+/// `default` when no adapter is given; `None` when the tag is malformed or
+/// the adapter cannot be part of a macro name.
+fn materialization_adapter(source: &str, tokens: &Tokens<'_>) -> Option<String> {
+    let mut adapter = "default".to_string();
+    let mut rest = tokens;
+    while !rest.is_empty() {
+        let [(Token::Comma, _), after @ ..] = rest else {
+            return None;
+        };
+        rest = match after {
+            [(Token::Ident("default"), _), tail @ ..] => tail,
+            [
+                (Token::Ident("adapter"), _),
+                (Token::Assign, _),
+                (Token::Str(name), _),
+                tail @ ..,
+            ] => {
+                adapter = (*name).to_string();
+                tail
+            }
+            [
+                (Token::Ident("adapter"), _),
+                (Token::Assign, _),
+                (Token::String(name), _),
+                tail @ ..,
+            ] => {
+                adapter = name.to_string();
+                tail
+            }
+            [
+                (Token::Ident("supported_languages"), _),
+                (Token::Assign, _),
+                tail @ ..,
+            ] => skip_expression(source, tail)?,
+            _ => return None,
+        };
+    }
+    let is_name = !adapter.is_empty()
+        && adapter
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    is_name.then_some(adapter)
+}
+
+/// The tokens after one expression: up to the next comma outside brackets.
+/// `None` when the tokens up to there are not an expression.
+fn skip_expression<'a, 's>(source: &str, tokens: &'a Tokens<'s>) -> Option<&'a Tokens<'s>> {
+    let mut depth = 0usize;
+    let end = tokens
+        .iter()
+        .position(|(token, _)| {
+            match token {
+                Token::ParenOpen | Token::BracketOpen | Token::BraceOpen => depth += 1,
+                Token::ParenClose | Token::BracketClose | Token::BraceClose => {
+                    depth = depth.saturating_sub(1);
+                }
+                Token::Comma => return depth == 0,
+                _ => {}
+            }
+            false
+        })
+        .unwrap_or(tokens.len());
+    let (first, last) = (tokens.first()?, tokens[..end].last()?);
+    let text = &source[first.1.start_offset as usize..last.1.end_offset as usize];
+    let expression = format!("{{{{ {text} }}}}");
+    minijinja::machinery::parse(&expression, "<expression>", SyntaxConfig::default()).ok()?;
+    Some(&tokens[end..])
+}
+
 fn to_u32(offset: usize) -> u32 {
     u32::try_from(offset).unwrap_or(u32::MAX)
 }
 
 /// Maps byte offsets in a rewritten source back to the source as written.
-/// Rewriting replaces identifiers only, so lines do not move.
+/// Rewriting keeps the newlines of the text it replaces, so lines do not
+/// move.
 #[derive(Debug, Default)]
 struct OffsetMap {
     /// The replaced ranges, in order.
@@ -167,25 +519,28 @@ impl OffsetMap {
     /// The offset in the source as written. An offset inside a replacement
     /// maps into the text it replaced.
     fn original(&self, offset: u32) -> u32 {
-        let mut shifted = offset;
-        for edit in &self.edits {
-            if offset >= edit.rewritten.end {
-                shifted = offset - edit.rewritten.end + edit.original.end;
-            } else {
-                if offset > edit.rewritten.start {
-                    let within = offset - edit.rewritten.start;
-                    return (edit.original.start + within).min(edit.original.end);
-                }
-                break;
-            }
+        let before = self
+            .edits
+            .partition_point(|edit| edit.rewritten.end <= offset);
+        if let Some(edit) = self.edits.get(before)
+            && offset > edit.rewritten.start
+        {
+            let within = offset - edit.rewritten.start;
+            return (edit.original.start + within).min(edit.original.end);
         }
-        shifted
+        match before.checked_sub(1).map(|i| &self.edits[i]) {
+            Some(edit) => offset - edit.rewritten.end + edit.original.end,
+            None => offset,
+        }
     }
 }
 
 struct Converter {
     source: SourceId,
     offsets: OffsetMap,
+    /// Whether the source was rewritten, which wraps every `do` tag's
+    /// expressions in a call to [`DO_EXPR`].
+    wrapped_do: bool,
 }
 
 impl Converter {
@@ -287,8 +642,43 @@ impl Converter {
             },
             ast::Stmt::Continue(_) => Stmt::Continue,
             ast::Stmt::Break(_) => Stmt::Break,
-            ast::Stmt::Do(do_stmt) => Stmt::Do(self.call(&do_stmt.call)),
+            ast::Stmt::Do(do_stmt) => self.do_stmt(&do_stmt.call),
         }
+    }
+
+    /// A `do` tag. When the source was rewritten, its expressions are the
+    /// arguments of the [`DO_EXPR`] call wrapped around them; several are an
+    /// implied tuple, as dbt Fusion reads them.
+    fn do_stmt(&self, call: &ast::Spanned<ast::Call<'_>>) -> Stmt {
+        let is_wrapper =
+            self.wrapped_do && matches!(&call.expr, ast::Expr::Var(var) if var.id == DO_EXPR);
+        if !is_wrapper {
+            let call = self.call(call);
+            return Stmt::Do(Expr {
+                span: call.span,
+                kind: ExprKind::Call(call),
+            });
+        }
+        // The rewriting wraps positional expressions only.
+        let mut exprs: Vec<Expr> = self
+            .args(&call.args)
+            .into_iter()
+            .map(Arg::into_expr)
+            .collect();
+        if exprs.len() == 1 {
+            return Stmt::Do(exprs.pop().expect("one expression"));
+        }
+        let span = match (exprs.first(), exprs.last()) {
+            (Some(first), Some(last)) => Span {
+                end: last.span.end,
+                ..first.span
+            },
+            _ => self.span(call.span()),
+        };
+        Stmt::Do(Expr {
+            span,
+            kind: ExprKind::Tuple(exprs),
+        })
     }
 
     fn macro_def(&self, def: &ast::Spanned<ast::Macro<'_>>) -> MacroDef {

@@ -171,8 +171,8 @@ impl<'a> Interp<'a> {
                 let value = self.eval_call(st, call, Some(caller))?;
                 self.emit(st, &value, call.span)?;
             }
-            Stmt::Do(call) => {
-                self.eval_call(st, call, None)?;
+            Stmt::Do(expr) => {
+                self.eval(st, expr)?;
             }
             Stmt::Break => {
                 return Ok(Some(Flow {

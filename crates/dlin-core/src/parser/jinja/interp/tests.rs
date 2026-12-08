@@ -932,6 +932,339 @@ fn test_block_spans_point_into_the_file_as_written() {
     assert_eq!(call_text("test_is_even"), "source('raw', 'numbers')");
 }
 
+/// A `{% materialization %}` block in a macro file defines the macro
+/// `materialization_<name>_<adapter>` as dbt Fusion names it, alongside the
+/// file's other macros, whatever the tag's arguments and layout.
+#[test]
+fn materialization_block_defines_a_macro() {
+    let source = r#"{% materialization custom_mat, default %}
+  {% call statement("main") %}{{ sql }}{% endcall %}
+  {{ return({'relations': []}) }}
+{% endmaterialization %}
+{%- materialization incremental_x,
+    adapter='bigquery',
+    supported_languages=['sql', 'python'] -%}
+select 1
+{%- endmaterialization %}
+{% macro after() %}{{ ref('after') }}{% endmacro %}"#;
+    let macros = library(&[source]);
+    assert!(macros.unparsed.is_empty());
+    for name in [
+        "materialization_custom_mat_default",
+        "materialization_incremental_x_bigquery",
+        "after",
+    ] {
+        assert!(macros.get(name).is_some(), "{name} is defined");
+    }
+    assert!(
+        macros
+            .get("materialization_custom_mat_default")
+            .unwrap()
+            .params
+            .is_empty()
+    );
+
+    // The tag spanning three lines is rewritten without moving the lines
+    // after it.
+    let def = macros.get("after").unwrap();
+    let ir::Stmt::Emit(expr) = &def.body[0] else {
+        panic!("expected an emit");
+    };
+    assert_eq!(
+        &source[expr.span.start as usize..expr.span.end as usize],
+        "ref('after')"
+    );
+    assert_eq!(expr.span.line, 10);
+}
+
+/// Only macro files define materializations; in a model the tag is still
+/// unknown syntax.
+#[test]
+fn materialization_tag_in_a_model_is_not_rewritten() {
+    assert!(
+        super::convert::parse_template(
+            r#"{% materialization m, default %}select 1{% endmaterialization %}"#,
+            ir::SourceId::Template,
+        )
+        .is_err()
+    );
+}
+
+/// dbt Fusion accepts any expression in a `do` tag, such as a conditional
+/// expression without `else`, and evaluates it for its effects.
+#[test]
+fn do_tag_accepts_any_expression() {
+    let sql = r#"{% set names = [] %}
+{%- do names.append('a') if var('flag') %}
+{%- do names.append('b') if not var('flag') else names.append('c') -%}
+{% do names.append('d'), names.append('e') %}
+{%- for n in names %}{{ ref(n) }}{% endfor %}"#;
+    let e = extract_with(sql, &[], &[("flag", serde_json::json!(true))]);
+    assert_eq!(ref_names(&e), vec!["a", "c", "d", "e"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+    let e = extract_with(sql, &[], &[("flag", serde_json::json!(false))]);
+    assert_eq!(ref_names(&e), vec!["b", "d", "e"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+
+    // The form found in dbt_external_tables, in a macro file.
+    let macros = library(&[r#"{% macro log_if_empty(items) %}
+  {% do log('empty', info = true) if items == [] %}
+{% endmacro %}"#]);
+    assert!(macros.unparsed.is_empty());
+    assert!(macros.get("log_if_empty").is_some());
+}
+
+/// A dependency in a `do` expression keeps its span in the file as written.
+#[test]
+fn do_expression_spans_point_into_the_source_as_written() {
+    let sql = r#"{% set x = [] %}{% do x.append(ref('a')) if true %}"#;
+    let template = super::convert::parse_template(sql, ir::SourceId::Template).unwrap();
+    let ir::Stmt::Do(expr) = &template.body[1] else {
+        panic!("expected a do statement");
+    };
+    let text = &sql[expr.span.start as usize..expr.span.end as usize];
+    assert!(
+        text.trim_start().starts_with("x.append(ref('a'))"),
+        "{text}"
+    );
+    let e = extract(sql);
+    assert_eq!(ref_names(&e), vec!["a"]);
+}
+
+/// A materialization or test tag dbt Fusion rejects, or a block closed by
+/// the tag of another kind, leaves the file unparsed.
+#[test]
+fn malformed_dbt_blocks_are_unparsed() {
+    for source in [
+        r#"{% materialization m nonsense %}{% endmaterialization %}"#,
+        r#"{% materialization m, unknown='x' %}{% endmaterialization %}"#,
+        r#"{% materialization m, default, %}{% endmaterialization %}"#,
+        r#"{% materialization m, supported_languages=+ %}{% endmaterialization %}"#,
+        r#"{% materialization m, supported_languages=['sql' %}{% endmaterialization %}"#,
+        r#"{% materialization m, supported_languages= %}{% endmaterialization %}"#,
+        r#"{% materialization m, adapter='not a name' %}{% endmaterialization %}"#,
+        r#"{% materialization %}{% endmaterialization %}"#,
+        r#"{% materialization m %}{% endmacro %}"#,
+        r#"{% macro m() %}{% endmaterialization %}"#,
+        r#"{% test t(model) %}{% endmaterialization %}"#,
+        r#"{% materialization m %}{% endtest %}"#,
+        r#"{% macro m() %}{% endtest %}"#,
+    ] {
+        let macros = library(&[source]);
+        assert_eq!(
+            macros.unparsed,
+            [PathBuf::from("macros/m0.sql")],
+            "{source}"
+        );
+    }
+}
+
+/// As in dbt Fusion, the last `adapter` of a materialization tag names it.
+#[test]
+fn last_materialization_adapter_wins() {
+    let macros = library(&[
+        r#"{% materialization m, adapter='x', default, adapter="y" %}select 1{% endmaterialization %}"#,
+    ]);
+    assert!(macros.unparsed.is_empty());
+    assert!(macros.get("materialization_m_y").is_some());
+}
+
+/// What dbt Fusion does not read as expressions in a `do` tag leaves the
+/// source unparsed, even though a call would accept it as arguments.
+#[test]
+fn do_tag_without_an_expression_is_unparsed() {
+    for body in [
+        "",
+        "x=ref('a')",
+        "*ref('a')",
+        "**ref('a')",
+        "ref('a'),",
+        "ref('a'), ref('b'),",
+        ", ref('a')",
+    ] {
+        let sql = format!("{{% do {body} %}}");
+        assert!(
+            super::convert::parse_template(&sql, ir::SourceId::Template).is_err(),
+            "{sql}"
+        );
+        let macros = library(&[&format!("{{% macro m() %}}{sql}{{% endmacro %}}")]);
+        assert_eq!(macros.unparsed, [PathBuf::from("macros/m0.sql")], "{sql}");
+        // A model that cannot be parsed is partial, as before.
+        let e = extract(&sql);
+        assert!(!e.reasons.is_empty(), "{sql}");
+    }
+    // Inside brackets, keyword arguments, splats and trailing commas are
+    // part of an expression.
+    let e = extract_with(
+        r#"{% set xs = [] %}{% do xs.extend(*[['a', ],]) if var('flag', true) %}{% do dict(k=xs) %}{{ ref(xs[0]) }}"#,
+        &[],
+        &[],
+    );
+    assert_eq!(ref_names(&e), vec!["a"]);
+}
+
+/// A user's own function named like the rewriting's wrapper is called as
+/// written.
+#[test]
+fn do_wrapper_name_is_not_unwrapped_unless_rewritten() {
+    let template = super::convert::parse_template(
+        r#"{% do __dlin_do_expr(ref('a')) %}"#,
+        ir::SourceId::Template,
+    )
+    .unwrap();
+    let ir::Stmt::Do(expr) = &template.body[0] else {
+        panic!("expected a do statement");
+    };
+    assert!(matches!(expr.kind, ir::ExprKind::Call(_)));
+}
+
+/// Spans point into the source as written after several rewritten tags, in
+/// files with multi-byte characters and CRLF line ends.
+#[test]
+fn rewritten_spans_point_into_the_source_as_written() {
+    let source = "{% macro m() %}\r\n{%- do log('é') if true -%}\r\n{% do a, b %}\r\n{% endmacro %}\r\n{% materialization x,\r\n adapter='duckdb' %}\u{3000}{% endmaterialization %}\r\n{% macro after() %}{{ ref('é') }}{% endmacro %}";
+    let macros = library(&[source]);
+    assert!(macros.unparsed.is_empty());
+    let def = macros.get("m").unwrap();
+    let texts: Vec<&str> = def
+        .body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            ir::Stmt::Do(expr) => Some(&source[expr.span.start as usize..expr.span.end as usize]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["log('é') if true", "a, b"]);
+
+    let def = macros.get("after").unwrap();
+    let ir::Stmt::Emit(expr) = &def.body[0] else {
+        panic!("expected an emit");
+    };
+    assert_eq!(
+        &source[expr.span.start as usize..expr.span.end as usize],
+        "ref('é')"
+    );
+    assert_eq!(expr.span.line, 7);
+
+    // A `do` tag whose expression starts on a later line.
+    let source = "{% macro m() %}{% do\n\n  log('x') if true %}\n{{ ref('a') }}{% endmacro %}";
+    let macros = library(&[source]);
+    let def = macros.get("m").unwrap();
+    let ir::Stmt::Do(expr) = &def.body[0] else {
+        panic!("expected a do statement");
+    };
+    assert_eq!(
+        (
+            expr.span.line,
+            &source[expr.span.start as usize..expr.span.end as usize]
+        ),
+        (3, "log('x') if true")
+    );
+    let ir::Stmt::Emit(expr) = &def.body[2] else {
+        panic!("expected an emit");
+    };
+    assert_eq!(expr.span.line, 4);
+}
+
+/// dbt Fusion skips any Unicode whitespace between the tokens of a tag;
+/// a no-break space elsewhere, in a string or a raw block, stays as
+/// written.
+#[test]
+fn unicode_whitespace_in_tags_is_whitespace() {
+    let nbsp = |text: &str| text.replace("<NBSP>", "\u{a0}");
+    let macros = [nbsp(
+        r#"{% macro uses_nbsp(relation) %}
+  select *<NBSP>from {{<NBSP>relation<NBSP>}}
+{%<NBSP>endmacro<NBSP>%}"#,
+    )];
+    let macros: Vec<&str> = macros.iter().map(String::as_str).collect();
+    assert!(library(&macros).unparsed.is_empty());
+
+    let sql = nbsp(
+        r#"select '<NBSP>' from {{<NBSP>uses_nbsp(ref('a<NBSP>b')) }} {% raw %}{{<NBSP>{% endraw %}"#,
+    );
+    let e = extract_with(&sql, &macros, &[]);
+    assert_eq!(ref_names(&e), vec!["a\u{a0}b"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+
+    let template = super::convert::parse_template(&sql, ir::SourceId::Template).unwrap();
+    let ir::Stmt::Emit(expr) = &template.body[1] else {
+        panic!("expected an emit");
+    };
+    assert_eq!(
+        &sql[expr.span.start as usize..expr.span.end as usize],
+        nbsp("uses_nbsp(ref('a<NBSP>b'))")
+    );
+    let ir::Stmt::Raw(text) = &template.body[3] else {
+        panic!("expected raw text");
+    };
+    assert_eq!(&**text, nbsp("{{<NBSP>"));
+
+    // A three-byte space, on several lines and before a trimming tag end.
+    let sql =
+        "{{\u{3000}ref(\n\u{3000}'a')\u{2003}-}}\n{%\u{a0}if true\u{a0}%}{{ ref('b') }}{% endif %}";
+    let e = extract(sql);
+    assert_eq!(ref_names(&e), vec!["a", "b"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+/// Recovering Unicode whitespace resumes at the failing tag, so many tags
+/// each with such whitespace are parsed; a tag that would need work
+/// quadratic in its length stops at a budget and fails to parse instead.
+#[test]
+fn unicode_whitespace_recovery_is_bounded() {
+    let sql = "{{\u{a0}ref('a') }}\n".repeat(10_000);
+    let template = super::convert::parse_template(&sql, ir::SourceId::Template).unwrap();
+    // An emit and a newline per tag, without the final newline.
+    assert_eq!(template.body.len(), 19_999);
+
+    let long_tag = format!("{{{{ [{}] }}}}", "1,\u{a0}".repeat(20_000));
+    assert!(super::convert::parse_template(&long_tag, ir::SourceId::Template).is_err());
+    // A long run of such whitespace between two tokens is one recovery.
+    let sql = format!(
+        "{{%{}if true %}}{{{{ ref('a') }}}}{{% endif %}}",
+        "\u{a0} \u{3000}\n".repeat(50_000)
+    );
+    let e = extract(&sql);
+    assert_eq!(ref_names(&e), vec!["a"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+    // The newlines in the run stay, so the lines after it do not move.
+    let template = super::convert::parse_template(&sql, ir::SourceId::Template).unwrap();
+    let ir::Stmt::If { then, .. } = &template.body[0] else {
+        panic!("expected an if");
+    };
+    let ir::Stmt::Emit(expr) = &then[0] else {
+        panic!("expected an emit");
+    };
+    assert_eq!(expr.span.line, 50_001);
+    assert!(matches!(
+        super::convert::parse_var_template(
+            &format!("{{{{ [{}] }}}}", "1,\u{a0}".repeat(2_000)),
+            1_000_000
+        ),
+        Err(super::convert::VarTemplateParseError::Budget)
+    ));
+}
+
+/// dbt Fusion recognizes the tags of raw blocks with ASCII whitespace only,
+/// so a raw tag with other whitespace stays unparsed and does not hide what
+/// follows it.
+#[test]
+fn unicode_whitespace_does_not_open_or_close_raw_blocks() {
+    for sql in [
+        "{%\u{a0}raw %}{{ ref('a') }}{% endraw %}",
+        "{%- raw\u{a0}-%}{{ ref('a') }}{% endraw %}",
+        "{% raw\u{a0}+%}{{ ref('a') }}{% endraw %}",
+        "{%+\u{a0}raw %}{{ ref('a') }}{% endraw %}",
+        "{% raw %}{{ ref('a') }}{%\u{a0}endraw %}",
+    ] {
+        assert!(
+            super::convert::parse_template(sql, ir::SourceId::Template).is_err(),
+            "{sql:?}"
+        );
+    }
+}
+
 // ----- mutable containers whatever made them ---------------------------
 
 /// A dict or a list behaves the same whether a literal, `dict()`, `var()`, a
