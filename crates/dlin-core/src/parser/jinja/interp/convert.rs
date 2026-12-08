@@ -25,7 +25,8 @@ pub(crate) struct ParseFailure {
 
 /// Parse a template and convert it to IR.
 pub(crate) fn parse_template(source: &str, id: SourceId) -> Result<Template, ParseFailure> {
-    parse_dbt_syntax(&normalize_tag_whitespace(source), id, BlockSet::Template)
+    let source = normalize_tag_whitespace(source).map_err(ParseFailure::from)?;
+    parse_dbt_syntax(&source, id, BlockSet::Template)
 }
 
 pub(super) enum VarTemplateParseError {
@@ -44,7 +45,7 @@ pub(super) fn parse_var_template(
     if source.len() > MAX_BYTES {
         return Err(VarTemplateParseError::Budget);
     }
-    let source = normalize_tag_whitespace(source);
+    let source = normalize_tag_whitespace(source).map_err(|_| VarTemplateParseError::Budget)?;
     let mut token_count = 0;
     for token in minijinja::machinery::tokenize(&source, false, SyntaxConfig::default()) {
         if token_count == available_tokens {
@@ -73,7 +74,8 @@ pub(super) fn parse_var_template(
 ///   defines `materialization_name_x` (`default` when no adapter is given),
 ///   a macro without parameters.
 pub(crate) fn parse_macro_file(source: &str, id: SourceId) -> Result<Template, ParseFailure> {
-    parse_dbt_syntax(&normalize_tag_whitespace(source), id, BlockSet::MacroFile)
+    let source = normalize_tag_whitespace(source).map_err(ParseFailure::from)?;
+    parse_dbt_syntax(&source, id, BlockSet::MacroFile)
 }
 
 /// Which dbt blocks a source may define.
@@ -136,62 +138,104 @@ fn is_unicode_space(c: char) -> bool {
     !c.is_ascii() && c.is_whitespace()
 }
 
+/// The work [`normalize_tag_whitespace`] did not finish within its budget.
+#[derive(Debug)]
+struct NormalizeBudget {
+    /// 1-based line of the whitespace it stopped at.
+    line: u32,
+}
+
+impl From<NormalizeBudget> for ParseFailure {
+    fn from(budget: NormalizeBudget) -> Self {
+        ParseFailure {
+            line: Some(budget.line),
+        }
+    }
+}
+
 /// Replace the non-ASCII whitespace between the tokens of tags with ASCII
 /// spaces of the same byte length, so offsets and lines do not change.
 ///
 /// dbt Fusion's lexer skips any Unicode whitespace between the tokens of a
 /// tag (`{{<NBSP>relation }}`); minijinja's skips ASCII whitespace only and
 /// fails on the character. Each failure the tokenizer reports at such a
-/// character is replaced, so text outside tags and in strings, which the
-/// tokenizer never fails on, is kept. Both recognize the delimiters of raw
-/// blocks with ASCII whitespace only, so a replacement that would make a
-/// tag open a raw block is not made, and the source fails to parse as it
-/// does in dbt Fusion.
-fn normalize_tag_whitespace(source: &str) -> Cow<'_, str> {
-    let candidates = source.chars().filter(|&c| is_unicode_space(c)).count();
-    if candidates == 0 {
-        return Cow::Borrowed(source);
+/// character inside a tag is replaced, so text outside tags and in strings,
+/// which the tokenizer never fails on, is kept. Both recognize the
+/// delimiters of raw blocks with ASCII whitespace only, so a replacement
+/// that would make a tag open a raw block is not made, and the source fails
+/// to parse as it does in dbt Fusion.
+///
+/// After a replacement, tokenizing resumes at the start of the tag that
+/// failed, where the tokenizer is at the top level of the template again.
+/// The bytes tokenized in all are bounded in proportion to the source, and
+/// a source that needs more is reported as not analysed rather than taking
+/// quadratic time.
+fn normalize_tag_whitespace(source: &str) -> Result<Cow<'_, str>, NormalizeBudget> {
+    if !source.chars().any(is_unicode_space) {
+        return Ok(Cow::Borrowed(source));
     }
+    let budget = source.len().saturating_mul(8).saturating_add(1024);
+    let mut spent = 0usize;
     let mut text = source.to_string();
-    // Each round replaces one character, so this ends.
-    for _ in 0..candidates {
-        let Some(error) = minijinja::machinery::tokenize(&text, false, SyntaxConfig::default())
-            .find_map(Result::err)
-        else {
+    let mut resume = 0usize;
+    loop {
+        let mut open = None;
+        let mut failure = None;
+        for token in minijinja::machinery::tokenize(&text[resume..], false, SyntaxConfig::default())
+        {
+            match token {
+                Ok((Token::BlockStart | Token::VariableStart, span)) => {
+                    open = Some(resume + span.start_offset as usize);
+                }
+                Ok((Token::BlockEnd | Token::VariableEnd, _)) => open = None,
+                Ok(_) => {}
+                Err(error) => {
+                    failure = error.range().map(|range| resume + range.start);
+                    break;
+                }
+            }
+        }
+        // Only a failure inside a tag at a Unicode space is recovered.
+        let (Some(at), Some(tag)) = (failure, open) else {
             break;
         };
-        let Some(start) = error.range().map(|range| range.start) else {
+        let Some(c) = text.get(at..).and_then(|rest| rest.chars().next()) else {
             break;
         };
-        let Some(c) = text.get(start..).and_then(|rest| rest.chars().next()) else {
-            break;
-        };
-        if !is_unicode_space(c) || in_raw_tag(&text, start) {
+        if !is_unicode_space(c) || in_raw_tag(&text[tag..], at - tag) {
             break;
         }
-        text.replace_range(start..start + c.len_utf8(), &" ".repeat(c.len_utf8()));
+        spent = spent.saturating_add(at - resume + 1);
+        if spent > budget {
+            let line = text[..at].matches('\n').count() + 1;
+            return Err(NormalizeBudget {
+                line: u32::try_from(line).unwrap_or(u32::MAX),
+            });
+        }
+        text.replace_range(at..at + c.len_utf8(), &" ".repeat(c.len_utf8()));
+        resume = tag;
     }
-    Cow::Owned(text)
+    Ok(Cow::Owned(text))
 }
 
-/// Whether the character at `at` is whitespace inside a tag that reads as
-/// `{% raw %}` once its whitespace is ASCII.
-fn in_raw_tag(text: &str, at: usize) -> bool {
-    let Some(open) = text[..at].rfind("{%") else {
+/// Whether the character at `at` in `tag`, which starts with `{%`, is
+/// whitespace in a tag that reads as `{% raw %}` once its whitespace is
+/// ASCII.
+fn in_raw_tag(tag: &str, at: usize) -> bool {
+    let is_space = |c: char| c.is_whitespace();
+    let Some(rest) = tag.strip_prefix("{%") else {
         return false;
     };
-    let is_space = |c: char| c.is_whitespace();
-    let rest = &text[open + 2..];
     let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
     let Some(rest) = rest.trim_start_matches(is_space).strip_prefix("raw") else {
         return false;
     };
     let rest = rest.trim_start_matches(is_space);
-    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
     let Some(close) = rest.strip_prefix("%}") else {
         return false;
     };
-    at < text.len() - close.len()
+    at < tag.len() - close.len()
 }
 
 type Tokens<'s> = [(Token<'s>, minijinja::machinery::Span)];
@@ -239,9 +283,16 @@ fn rewrite_tags(source: &str, blocks: BlockSet) -> Option<(String, OffsetMap)> {
                     return None;
                 }
                 // The whitespace after the keyword is replaced too, so the
-                // first expression starts right after the inserted `(`.
+                // first expression starts right after the inserted `(`. Its
+                // newlines are kept before the `(` so that the expression and
+                // what follows stay on their lines.
                 let first = tokens[index + 2].1.start_offset;
-                replacements.push((keyword_range.start..first, format!("do {DO_EXPR}(")));
+                let space = &source[keyword_range.end as usize..first as usize];
+                let newlines = "\n".repeat(space.matches('\n').count());
+                replacements.push((
+                    keyword_range.start..first,
+                    format!("do{newlines} {DO_EXPR}("),
+                ));
                 let at = tokens[end].1.start_offset;
                 replacements.push((at..at, ")".to_string()));
             }

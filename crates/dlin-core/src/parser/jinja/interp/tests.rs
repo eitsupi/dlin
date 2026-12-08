@@ -1135,6 +1135,7 @@ fn rewritten_spans_point_into_the_source_as_written() {
         })
         .collect();
     assert_eq!(texts, ["log('é') if true", "a, b"]);
+
     let def = macros.get("after").unwrap();
     let ir::Stmt::Emit(expr) = &def.body[0] else {
         panic!("expected an emit");
@@ -1144,6 +1145,25 @@ fn rewritten_spans_point_into_the_source_as_written() {
         "ref('é')"
     );
     assert_eq!(expr.span.line, 7);
+
+    // A `do` tag whose expression starts on a later line.
+    let source = "{% macro m() %}{% do\n\n  log('x') if true %}\n{{ ref('a') }}{% endmacro %}";
+    let macros = library(&[source]);
+    let def = macros.get("m").unwrap();
+    let ir::Stmt::Do(expr) = &def.body[0] else {
+        panic!("expected a do statement");
+    };
+    assert_eq!(
+        (
+            expr.span.line,
+            &source[expr.span.start as usize..expr.span.end as usize]
+        ),
+        (3, "log('x') if true")
+    );
+    let ir::Stmt::Emit(expr) = &def.body[2] else {
+        panic!("expected an emit");
+    };
+    assert_eq!(expr.span.line, 4);
 }
 
 /// dbt Fusion skips any Unicode whitespace between the tokens of a tag;
@@ -1188,6 +1208,27 @@ fn unicode_whitespace_in_tags_is_whitespace() {
     assert!(e.reasons.is_empty(), "{:?}", e.reasons);
 }
 
+/// Recovering Unicode whitespace resumes at the failing tag, so many tags
+/// each with such whitespace are parsed; a tag that would need work
+/// quadratic in its length stops at a budget and fails to parse instead.
+#[test]
+fn unicode_whitespace_recovery_is_bounded() {
+    let sql = "{{\u{a0}ref('a') }}\n".repeat(10_000);
+    let template = super::convert::parse_template(&sql, ir::SourceId::Template).unwrap();
+    // An emit and a newline per tag, without the final newline.
+    assert_eq!(template.body.len(), 19_999);
+
+    let long_tag = format!("{{{{ [{}] }}}}", "1,\u{a0}".repeat(20_000));
+    assert!(super::convert::parse_template(&long_tag, ir::SourceId::Template).is_err());
+    assert!(matches!(
+        super::convert::parse_var_template(
+            &format!("{{{{ [{}] }}}}", "1,\u{a0}".repeat(2_000)),
+            1_000_000
+        ),
+        Err(super::convert::VarTemplateParseError::Budget)
+    ));
+}
+
 /// dbt Fusion recognizes the tags of raw blocks with ASCII whitespace only,
 /// so a raw tag with other whitespace stays unparsed and does not hide what
 /// follows it.
@@ -1196,6 +1237,8 @@ fn unicode_whitespace_does_not_open_or_close_raw_blocks() {
     for sql in [
         "{%\u{a0}raw %}{{ ref('a') }}{% endraw %}",
         "{%- raw\u{a0}-%}{{ ref('a') }}{% endraw %}",
+        "{% raw\u{a0}+%}{{ ref('a') }}{% endraw %}",
+        "{%+\u{a0}raw %}{{ ref('a') }}{% endraw %}",
         "{% raw %}{{ ref('a') }}{%\u{a0}endraw %}",
     ] {
         assert!(
