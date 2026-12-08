@@ -264,7 +264,7 @@ fn rewrite_tags(source: &str, blocks: BlockSet) -> Option<(String, OffsetMap)> {
                 let Some((Token::Ident(name), _)) = tokens.get(index + 2) else {
                     return None;
                 };
-                let adapter = materialization_adapter(&tokens[index + 3..end])?;
+                let adapter = materialization_adapter(source, &tokens[index + 3..end])?;
                 // The tag's arguments are dropped; the newlines in them are
                 // kept so that lines do not move.
                 let last = tokens[end - 1].1.end_offset;
@@ -352,7 +352,7 @@ fn is_do_expression(tokens: &Tokens<'_>) -> bool {
 /// `adapter='x'` (the last one wins) and `supported_languages=<expr>`.
 /// `default` when no adapter is given; `None` when the tag is malformed or
 /// the adapter cannot be part of a macro name.
-fn materialization_adapter(tokens: &Tokens<'_>) -> Option<String> {
+fn materialization_adapter(source: &str, tokens: &Tokens<'_>) -> Option<String> {
     let mut adapter = "default".to_string();
     let mut rest = tokens;
     while !rest.is_empty() {
@@ -383,7 +383,7 @@ fn materialization_adapter(tokens: &Tokens<'_>) -> Option<String> {
                 (Token::Ident("supported_languages"), _),
                 (Token::Assign, _),
                 tail @ ..,
-            ] => skip_expression(tail)?,
+            ] => skip_expression(source, tail)?,
             _ => return None,
         };
     }
@@ -395,22 +395,28 @@ fn materialization_adapter(tokens: &Tokens<'_>) -> Option<String> {
 }
 
 /// The tokens after one expression: up to the next comma outside brackets.
-/// `None` when the expression is empty or its brackets do not balance.
-fn skip_expression<'a, 's>(tokens: &'a Tokens<'s>) -> Option<&'a Tokens<'s>> {
+/// `None` when the tokens up to there are not an expression.
+fn skip_expression<'a, 's>(source: &str, tokens: &'a Tokens<'s>) -> Option<&'a Tokens<'s>> {
     let mut depth = 0usize;
-    for (index, (token, _)) in tokens.iter().enumerate() {
-        match token {
-            Token::ParenOpen | Token::BracketOpen | Token::BraceOpen => depth += 1,
-            Token::ParenClose | Token::BracketClose | Token::BraceClose => {
-                depth = depth.checked_sub(1)?;
+    let end = tokens
+        .iter()
+        .position(|(token, _)| {
+            match token {
+                Token::ParenOpen | Token::BracketOpen | Token::BraceOpen => depth += 1,
+                Token::ParenClose | Token::BracketClose | Token::BraceClose => {
+                    depth = depth.saturating_sub(1);
+                }
+                Token::Comma => return depth == 0,
+                _ => {}
             }
-            Token::Comma if depth == 0 => {
-                return (index > 0).then_some(&tokens[index..]);
-            }
-            _ => {}
-        }
-    }
-    (depth == 0 && !tokens.is_empty()).then_some(&tokens[tokens.len()..])
+            false
+        })
+        .unwrap_or(tokens.len());
+    let (first, last) = (tokens.first()?, tokens[..end].last()?);
+    let text = &source[first.1.start_offset as usize..last.1.end_offset as usize];
+    let expression = format!("{{{{ {text} }}}}");
+    minijinja::machinery::parse(&expression, "<expression>", SyntaxConfig::default()).ok()?;
+    Some(&tokens[end..])
 }
 
 fn to_u32(offset: usize) -> u32 {
