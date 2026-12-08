@@ -159,8 +159,9 @@ impl From<NormalizeBudget> for ParseFailure {
 /// dbt Fusion's lexer skips any Unicode whitespace between the tokens of a
 /// tag (`{{<NBSP>relation }}`); minijinja's skips ASCII whitespace only and
 /// fails on the character. Each failure the tokenizer reports at such a
-/// character inside a tag is replaced, so text outside tags and in strings,
-/// which the tokenizer never fails on, is kept. Both recognize the
+/// character inside a tag is replaced, together with the whitespace after
+/// it up to the next token, so text outside tags and in strings, which the
+/// tokenizer never fails on, is kept. Both recognize the
 /// delimiters of raw blocks with ASCII whitespace only, so a replacement
 /// that would make a tag open a raw block is not made, and the source fails
 /// to parse as it does in dbt Fusion.
@@ -226,14 +227,21 @@ fn normalize_tag_whitespace(source: &str) -> Result<Cow<'_, str>, NormalizeBudge
                 line: u32::try_from(line).unwrap_or(u32::MAX),
             });
         }
-        // The whitespace between two tokens is replaced in one round.
+        // The whitespace between two tokens is replaced in one round; ASCII
+        // whitespace, including newlines, stays as written.
         let run: usize = text[at..]
             .chars()
             .take_while(|c| c.is_whitespace())
             .map(char::len_utf8)
             .sum();
-        let spaces = " ".repeat(run);
-        text.replace_range(at..at + run, &spaces);
+        let replaced: String = text[at..at + run]
+            .chars()
+            .flat_map(|c| {
+                let width = if c.is_ascii() { 0 } else { c.len_utf8() };
+                std::iter::repeat_n(' ', width).chain(c.is_ascii().then_some(c))
+            })
+            .collect();
+        text.replace_range(at..at + run, &replaced);
         resume = tag;
     }
     Ok(Cow::Owned(text))

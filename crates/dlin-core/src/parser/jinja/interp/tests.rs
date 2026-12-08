@@ -1223,11 +1223,20 @@ fn unicode_whitespace_recovery_is_bounded() {
     // A long run of such whitespace between two tokens is one recovery.
     let sql = format!(
         "{{%{}if true %}}{{{{ ref('a') }}}}{{% endif %}}",
-        "\u{a0} \u{3000}".repeat(100_000)
+        "\u{a0} \u{3000}\n".repeat(50_000)
     );
     let e = extract(&sql);
     assert_eq!(ref_names(&e), vec!["a"]);
     assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+    // The newlines in the run stay, so the lines after it do not move.
+    let template = super::convert::parse_template(&sql, ir::SourceId::Template).unwrap();
+    let ir::Stmt::If { then, .. } = &template.body[0] else {
+        panic!("expected an if");
+    };
+    let ir::Stmt::Emit(expr) = &then[0] else {
+        panic!("expected an emit");
+    };
+    assert_eq!(expr.span.line, 50_001);
     assert!(matches!(
         super::convert::parse_var_template(
             &format!("{{{{ [{}] }}}}", "1,\u{a0}".repeat(2_000)),
