@@ -179,6 +179,12 @@ impl Arg {
             Arg::Pos(e) | Arg::Kw(_, e) | Arg::PosSplat(e) | Arg::KwSplat(e) => e,
         }
     }
+
+    pub(crate) fn into_expr(self) -> Expr {
+        match self {
+            Arg::Pos(e) | Arg::Kw(_, e) | Arg::PosSplat(e) | Arg::KwSplat(e) => e,
+        }
+    }
 }
 
 /// The left-hand side of an assignment or a loop target.
@@ -268,7 +274,8 @@ pub(crate) enum Stmt {
         call: Call,
         caller: Arc<MacroDef>,
     },
-    Do(Call),
+    /// `{% do expr %}`: the expression is evaluated and its value dropped.
+    Do(Expr),
     Break,
     Continue,
     /// A construct the interpreter does not model. Its parts are kept so a
@@ -448,7 +455,7 @@ pub(crate) fn collect_names(stmts: &[Stmt], defaults: &[Expr], names: &mut Vec<A
                 call(c, names);
                 names.extend(caller.names.iter().cloned());
             }
-            Stmt::Do(c) => call(c, names),
+            Stmt::Do(e) => expr(e, names),
             Stmt::Unsupported { exprs, body, .. } => {
                 for e in exprs {
                     expr(e, names);

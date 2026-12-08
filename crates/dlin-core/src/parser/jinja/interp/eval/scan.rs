@@ -52,7 +52,7 @@ impl StaticCalls {
     pub(crate) fn scan_stmts(&mut self, stmts: &[Stmt]) {
         for stmt in stmts {
             match stmt {
-                Stmt::Emit(e) | Stmt::Set { expr: e, .. } => self.scan_expr(e),
+                Stmt::Emit(e) | Stmt::Set { expr: e, .. } | Stmt::Do(e) => self.scan_expr(e),
                 Stmt::Raw(_) | Stmt::Break | Stmt::Continue | Stmt::Macro(_) => {}
                 Stmt::For {
                     iter,
@@ -90,7 +90,6 @@ impl StaticCalls {
                     self.scan_call(call);
                     self.scan_stmts(&caller.body);
                 }
-                Stmt::Do(call) => self.scan_call(call),
                 Stmt::Unsupported { exprs, body, .. } => {
                     for e in exprs {
                         self.scan_expr(e);

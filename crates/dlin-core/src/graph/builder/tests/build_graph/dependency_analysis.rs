@@ -709,6 +709,77 @@ fn installed_macros_resolve_by_owner_and_keep_the_consumer_context() {
     );
 }
 
+/// Package macro files using syntax dbt Fusion accepts and minijinja does
+/// not (a no-break space in a tag, a materialization block, a `do` with a
+/// conditional expression) are parsed, so they are not project gaps and
+/// leave the other macros of their package available.
+#[test]
+fn package_macros_with_dbt_specific_syntax_are_parsed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("dbt_project.yml"), r#"name: root"#).unwrap();
+    fs::write(
+        root.join("packages.yml"),
+        "packages:\n  - package: example/example_pkg\n",
+    )
+    .unwrap();
+    let package = root.join("dbt_packages/example_pkg");
+    fs::create_dir_all(package.join("macros")).unwrap();
+    fs::write(package.join("dbt_project.yml"), r#"name: example_pkg"#).unwrap();
+    for (file, source) in [
+        (
+            "relation.sql",
+            r#"{% macro relation_of(name) %}{{ ref(name) }}{% endmacro %}"#.to_string(),
+        ),
+        (
+            "nbsp_in_tag.sql",
+            r#"{% macro uses_nbsp(relation) %}select * from {{<NBSP>relation }}{% endmacro %}"#
+                .replace("<NBSP>", "\u{a0}"),
+        ),
+        (
+            "materialization.sql",
+            r#"{% materialization custom_mat, default %}
+  {% call statement("main") %}{{ sql }}{% endcall %}
+  {{ return({'relations': []}) }}
+{% endmaterialization %}"#
+                .to_string(),
+        ),
+        (
+            "do_if.sql",
+            r#"{% macro log_if_empty(items) %}
+  {% do log('empty', info = true) if items == [] %}
+{% endmacro %}"#
+                .to_string(),
+        ),
+    ] {
+        fs::write(package.join("macros").join(file), source).unwrap();
+    }
+    fs::create_dir(root.join("models")).unwrap();
+    fs::write(root.join("models/upstream.sql"), r#"select 1"#).unwrap();
+    fs::write(
+        root.join("models/via_package.sql"),
+        r#"select * from {{ example_pkg.relation_of('upstream') }}"#,
+    )
+    .unwrap();
+    let project = DbtProject::load(root).unwrap();
+    let discovered = discover_files(&project.resolve_paths(root)).unwrap();
+    let report = build_graph_report_with_macro_resolution(
+        root,
+        &discovered,
+        &project.vars,
+        &project.macro_resolution(root),
+    )
+    .unwrap();
+    assert!(
+        report.project_gaps().is_empty(),
+        "{:?}",
+        report.project_gaps()
+    );
+    let graph = report.graph();
+    assert_eq!(analysis(graph, "model.via_package"), complete());
+    assert!(has_edge(graph, "model.upstream", "model.via_package"));
+}
+
 #[test]
 fn declared_packages_with_the_same_project_name_are_ambiguous() {
     let tmp = tempfile::tempdir().unwrap();
