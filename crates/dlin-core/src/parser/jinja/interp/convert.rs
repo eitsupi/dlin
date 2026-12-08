@@ -178,6 +178,9 @@ fn normalize_tag_whitespace(source: &str) -> Result<Cow<'_, str>, NormalizeBudge
     let mut spent = 0usize;
     let mut text = source.to_string();
     let mut resume = 0usize;
+    // Whether the tag at a start offset reads as a raw tag. Replacing its
+    // whitespace does not change that, so it is decided once per tag.
+    let mut raw_tag: Option<(usize, bool)> = None;
     loop {
         let mut open = None;
         let mut failure = None;
@@ -202,7 +205,18 @@ fn normalize_tag_whitespace(source: &str) -> Result<Cow<'_, str>, NormalizeBudge
         let Some(c) = text.get(at..).and_then(|rest| rest.chars().next()) else {
             break;
         };
-        if !is_unicode_space(c) || in_raw_tag(&text[tag..], at - tag) {
+        if !is_unicode_space(c) {
+            break;
+        }
+        let is_raw = match raw_tag {
+            Some((start, is_raw)) if start == tag => is_raw,
+            _ => {
+                let is_raw = is_raw_tag(&text[tag..]);
+                raw_tag = Some((tag, is_raw));
+                is_raw
+            }
+        };
+        if is_raw {
             break;
         }
         spent = spent.saturating_add(at - resume + 1);
@@ -212,16 +226,23 @@ fn normalize_tag_whitespace(source: &str) -> Result<Cow<'_, str>, NormalizeBudge
                 line: u32::try_from(line).unwrap_or(u32::MAX),
             });
         }
-        text.replace_range(at..at + c.len_utf8(), &" ".repeat(c.len_utf8()));
+        // The whitespace between two tokens is replaced in one round.
+        let run: usize = text[at..]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(char::len_utf8)
+            .sum();
+        let spaces = " ".repeat(run);
+        text.replace_range(at..at + run, &spaces);
         resume = tag;
     }
     Ok(Cow::Owned(text))
 }
 
-/// Whether the character at `at` in `tag`, which starts with `{%`, is
-/// whitespace in a tag that reads as `{% raw %}` once its whitespace is
-/// ASCII.
-fn in_raw_tag(tag: &str, at: usize) -> bool {
+/// Whether `tag`, which starts at the opening of a tag, reads as
+/// `{% raw %}` once its whitespace is ASCII. A failure inside such a tag is
+/// at its whitespace, which is not replaced.
+fn is_raw_tag(tag: &str) -> bool {
     let is_space = |c: char| c.is_whitespace();
     let Some(rest) = tag.strip_prefix("{%") else {
         return false;
@@ -232,10 +253,7 @@ fn in_raw_tag(tag: &str, at: usize) -> bool {
     };
     let rest = rest.trim_start_matches(is_space);
     let rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
-    let Some(close) = rest.strip_prefix("%}") else {
-        return false;
-    };
-    at < tag.len() - close.len()
+    rest.starts_with("%}")
 }
 
 type Tokens<'s> = [(Token<'s>, minijinja::machinery::Span)];

@@ -1220,6 +1220,14 @@ fn unicode_whitespace_recovery_is_bounded() {
 
     let long_tag = format!("{{{{ [{}] }}}}", "1,\u{a0}".repeat(20_000));
     assert!(super::convert::parse_template(&long_tag, ir::SourceId::Template).is_err());
+    // A long run of such whitespace between two tokens is one recovery.
+    let sql = format!(
+        "{{%{}if true %}}{{{{ ref('a') }}}}{{% endif %}}",
+        "\u{a0} \u{3000}".repeat(100_000)
+    );
+    let e = extract(&sql);
+    assert_eq!(ref_names(&e), vec!["a"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
     assert!(matches!(
         super::convert::parse_var_template(
             &format!("{{{{ [{}] }}}}", "1,\u{a0}".repeat(2_000)),
