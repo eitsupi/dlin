@@ -100,6 +100,7 @@ Examples:
   # Report whether the gaps are only dbt.* calls and dbt_date dispatches
   # (policy.acceptable; see the README for a complete CI check)
   dlin impact orders -o json \\
+    --accept-gap bundled_macro:dbt \\
     --accept-gap unsupported_macro_namespace:dbt \\
     --accept-gap unsupported_dispatch:dbt_date
 
@@ -153,8 +154,9 @@ Available types: model, source, seed, snapshot, test, exposure, semantic_model, 
 Accept the unresolved dependencies with reason CODE that name exactly
 NAMESPACE (repeatable). It sets policy in the report; it does not change
 exploration or proves_no_impact.
-CODE is one of: package_macro_unavailable, package_not_installed,
-unsupported_dispatch, unsupported_macro_namespace.
+CODE is one of: bundled_macro, package_macro_unavailable,
+package_not_installed, unsupported_dispatch, unsupported_macro_namespace.
+bundled_macro has the namespace dbt.
 NAMESPACE is the name written in the call, not the package that owns the
 selected macro. A missing package of the project is not accepted, even
 when its name matches a package_not_installed rule."

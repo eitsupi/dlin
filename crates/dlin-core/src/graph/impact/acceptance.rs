@@ -12,6 +12,7 @@ use crate::graph::exploration::ExplorationKind;
 
 /// The reason codes a rule can name: those whose reasons carry a namespace.
 pub const NAMESPACED_REASON_CODES: &[DependencyReasonCode] = &[
+    DependencyReasonCode::BundledMacro,
     DependencyReasonCode::PackageMacroUnavailable,
     DependencyReasonCode::PackageNotInstalled,
     DependencyReasonCode::UnsupportedDispatch,

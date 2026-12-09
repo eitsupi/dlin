@@ -754,6 +754,30 @@ fn accept_gap_judges_each_report_without_changing_the_exploration() {
     );
 }
 
+/// A call that reaches the bundled implementations of an audited dbt macro
+/// keeps its own gap: the audit holds for one revision of dbt Fusion, so it
+/// can be accepted but proves nothing. A namespace rule for `dbt` does not
+/// accept it.
+#[test]
+fn accept_gap_takes_bundled_dbt_macros_by_their_own_code() {
+    let tmp = small_project(&[
+        ("models/leaf.sql", "select 1 as id\n"),
+        (
+            "models/typed.sql",
+            "select cast(1 as {{ dbt.type_string() }}) as id\n",
+        ),
+    ]);
+    let policy = |rules: &[&str]| {
+        let report = impact_json(tmp.path(), &["leaf"], rules).remove(0);
+        assert_eq!(report["impacted_nodes"], serde_json::json!([]));
+        assert_eq!(report["proves_no_impact"], false);
+        report["policy"]["acceptable"].as_bool().unwrap()
+    };
+    assert!(!policy(&[]));
+    assert!(!policy(&["unsupported_macro_namespace:dbt"]));
+    assert!(policy(&["bundled_macro:dbt"]));
+}
+
 /// The same rules can accept the gaps of one input and not another.
 #[test]
 fn accept_gap_applies_to_each_input_on_its_own() {

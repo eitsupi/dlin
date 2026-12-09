@@ -1269,29 +1269,34 @@ fn bundled_dbt_macros_follow_the_dbt_dispatch_order() {
         "models/typed.sql",
         r#"select cast(1 as {{ dbt.type_string() }})"#,
     );
-    for (name, config, expected) in [
-        ("root_project", "", Ok(None)),
+    // The reason a call leaves, and whether pkg's ref is an edge.
+    for (name, config, reason, edge) in [
+        ("root_project", "", Some("bundled_macro"), false),
         (
             "root_project",
             "dispatch:\n  - macro_namespace: dbt\n    search_order: [root_project, dbt]\n",
-            Ok(None),
+            Some("bundled_macro"),
+            false,
         ),
         (
             "root_project",
             "dispatch:\n  - macro_namespace: dbt\n    search_order: [pkg, dbt]\n",
-            Ok(Some("model.from_pkg")),
+            None,
+            true,
         ),
         (
             "root_project",
             "dispatch:\n  - macro_namespace: dbt\n    search_order: [root_project]\n",
-            Err("unsupported_dispatch"),
+            Some("unsupported_dispatch"),
+            false,
         ),
         (
             "root_project",
             "dispatch:\n  - macro_namespace: dbt\n    search_order: [dbt_bigquery, dbt]\n",
-            Err("unsupported_dispatch"),
+            Some("unsupported_dispatch"),
+            false,
         ),
-        ("dbt", "", Err("unsupported_macro_namespace")),
+        ("dbt", "", Some("unsupported_macro_namespace"), false),
     ] {
         write("dbt_project.yml", &format!("name: {name}\n{config}"));
         let project = DbtProject::load(root).unwrap();
@@ -1305,18 +1310,17 @@ fn bundled_dbt_macros_follow_the_dbt_dispatch_order() {
         .unwrap();
         let graph = report.graph();
         let result = analysis(graph, "model.typed");
-        match expected {
-            Ok(edge) => {
-                assert_eq!(result, complete(), "{name}: {config}");
-                assert_eq!(
-                    has_edge(graph, "model.from_pkg", "model.typed"),
-                    edge.is_some(),
-                    "{name}: {config}"
-                );
-            }
-            Err(reason) => {
+        match reason {
+            None => assert_eq!(result, complete(), "{name}: {config}"),
+            Some(reason) => {
                 assert_eq!(result["unresolved"][0]["type"], reason, "{name}: {config}");
+                assert_eq!(result["unresolved"].as_array().unwrap().len(), 1);
             }
         }
+        assert_eq!(
+            has_edge(graph, "model.from_pkg", "model.typed"),
+            edge,
+            "{name}: {config}"
+        );
     }
 }

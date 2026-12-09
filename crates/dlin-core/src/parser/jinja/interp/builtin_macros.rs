@@ -9,8 +9,9 @@
 //! bundled implementations add no model dependency. They read no `ref()`,
 //! `source()`, `var()` or warehouse state, and only render their arguments
 //! into a SQL fragment. A call that resolves to them evaluates its arguments
-//! as usual and returns an unknown SQL fragment, which is not a reason while
-//! it is only rendered.
+//! as usual and returns an unknown SQL fragment. It leaves a `bundled_macro`
+//! reason, since another version of dbt or another adapter may select an
+//! implementation that was not audited; the user can accept it.
 //!
 //! The catalog covers these few macros only. It is not a proof for internal
 //! macros in general.

@@ -206,6 +206,19 @@ pub enum DependencyReason<L> {
         macro_name: String,
         at: L,
     },
+    /// A call that reached the implementations dbt bundles for one of a
+    /// few internal macros, such as `dbt.type_string()`. They were audited
+    /// for the bundled adapters of a fixed revision of dbt Fusion and add no
+    /// model dependency there; another version of dbt, or another adapter,
+    /// may select an implementation that does. The namespace is always
+    /// `dbt`, the namespace the implementations are dispatched in, whatever
+    /// the call names.
+    BundledMacro {
+        namespace: String,
+        #[serde(rename = "macro")]
+        macro_name: String,
+        at: L,
+    },
     PackageNotInstalled {
         namespace: String,
         at: L,
@@ -315,6 +328,7 @@ pub enum DependencyReasonCode {
     CyclicVarTemplate,
     UnsupportedDispatch,
     UnsupportedMacroNamespace,
+    BundledMacro,
     PackageNotInstalled,
     PackageMacroUnavailable,
     UnresolvedCall,
@@ -341,6 +355,7 @@ impl DependencyReasonCode {
         Self::CyclicVarTemplate,
         Self::UnsupportedDispatch,
         Self::UnsupportedMacroNamespace,
+        Self::BundledMacro,
         Self::PackageNotInstalled,
         Self::PackageMacroUnavailable,
         Self::UnresolvedCall,
@@ -366,6 +381,7 @@ impl DependencyReasonCode {
             Self::CyclicVarTemplate => "cyclic_var_template",
             Self::UnsupportedDispatch => "unsupported_dispatch",
             Self::UnsupportedMacroNamespace => "unsupported_macro_namespace",
+            Self::BundledMacro => "bundled_macro",
             Self::PackageNotInstalled => "package_not_installed",
             Self::PackageMacroUnavailable => "package_macro_unavailable",
             Self::UnresolvedCall => "unresolved_call",
@@ -408,6 +424,7 @@ impl<L> DependencyReason<L> {
             Self::UnsupportedMacroNamespace { .. } => {
                 DependencyReasonCode::UnsupportedMacroNamespace
             }
+            Self::BundledMacro { .. } => DependencyReasonCode::BundledMacro,
             Self::PackageNotInstalled { .. } => DependencyReasonCode::PackageNotInstalled,
             Self::PackageMacroUnavailable { .. } => DependencyReasonCode::PackageMacroUnavailable,
             Self::UnresolvedCall { .. } => DependencyReasonCode::UnresolvedCall,
@@ -439,6 +456,7 @@ impl<L> DependencyReason<L> {
     pub fn namespace(&self) -> Option<&str> {
         match self {
             Self::UnsupportedMacroNamespace { namespace, .. }
+            | Self::BundledMacro { namespace, .. }
             | Self::PackageNotInstalled { namespace, .. }
             | Self::PackageMacroUnavailable { namespace, .. } => Some(namespace),
             Self::UnsupportedDispatch { namespace, .. } => namespace.as_deref(),
@@ -455,6 +473,7 @@ impl<L> DependencyReason<L> {
             | Self::CyclicVarTemplate { at }
             | Self::UnsupportedDispatch { at, .. }
             | Self::UnsupportedMacroNamespace { at, .. }
+            | Self::BundledMacro { at, .. }
             | Self::PackageNotInstalled { at, .. }
             | Self::PackageMacroUnavailable { at, .. }
             | Self::UnresolvedCall { at, .. }
@@ -509,6 +528,15 @@ impl<L> DependencyReason<L> {
                 macro_name,
                 at,
             } => R::UnsupportedMacroNamespace {
+                namespace,
+                macro_name,
+                at: f(at),
+            },
+            R::BundledMacro {
+                namespace,
+                macro_name,
+                at,
+            } => R::BundledMacro {
                 namespace,
                 macro_name,
                 at: f(at),

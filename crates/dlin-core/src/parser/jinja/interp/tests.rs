@@ -1920,7 +1920,7 @@ fn string_membership_preserves_nested_list_freeze_failures() {
 /// Every form of a catalog call that reaches the bundled implementations
 /// renders an unknown SQL fragment; the dependencies of its arguments stay.
 #[test]
-fn bundled_dbt_macros_render_without_a_reason() {
+fn bundled_dbt_macros_are_reasons_of_their_own() {
     let library = library(&[]).with_resolution(&root_macro_resolution(), false);
     let e = extract_dependencies(
         r#"select cast(id as {{ dbt.type_string() }}), cast(t as {{ type_timestamp() }}),
@@ -1932,7 +1932,54 @@ fn bundled_dbt_macros_render_without_a_reason() {
     );
     assert_eq!(ref_names(&e), ["a", "b"]);
     assert_eq!(e.sources.len(), 1);
+    assert_eq!(codes(&e), ["bundled_macro"]);
+    let mut macros: Vec<_> = e
+        .reasons
+        .iter()
+        .map(|reason| match reason {
+            DependencyReason::BundledMacro {
+                namespace,
+                macro_name,
+                ..
+            } => {
+                assert_eq!(namespace, "dbt");
+                macro_name.as_str()
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    macros.sort();
+    macros.dedup();
+    assert_eq!(
+        macros,
+        [
+            "concat",
+            "hash",
+            "type_int",
+            "type_string",
+            "type_timestamp"
+        ]
+    );
+}
+
+/// The reason is recorded when an implementation runs, not when one is
+/// looked up, and without the conditions around the call, which select no
+/// dependency.
+#[test]
+fn bundled_dbt_macro_reasons_are_recorded_where_an_implementation_runs() {
+    let library = library(&[]).with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies(
+        r#"{% set hash_later = adapter.dispatch('hash', 'dbt') %}{% set wrapper = dbt.hash %}"#,
+        &library,
+        &HashMap::new(),
+    );
     assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+    let e = extract_dependencies(
+        r#"{% if target.type == 'bigquery' %}{{ dbt.type_string() }}{% endif %}"#,
+        &library,
+        &HashMap::new(),
+    );
+    assert_eq!(codes(&e), ["bundled_macro"]);
 }
 
 /// The result depends on the adapter, so using it to select a dependency is
@@ -1947,10 +1994,16 @@ fn bundled_dbt_macro_results_used_as_dependencies_are_reasons() {
         &HashMap::new(),
     );
     assert_eq!(ref_names(&e), ["conditional"]);
-    assert_eq!(codes(&e), ["runtime_value_unknown"]);
-    assert!(e.reasons.iter().all(|reason| matches!(reason,
-        DependencyReason::RuntimeValueUnknown { source: RuntimeValueSource::ContextObject, name: Some(name), .. }
-            if name == "dbt.type_string" || name == "dbt.concat")));
+    assert_eq!(codes(&e), ["bundled_macro", "runtime_value_unknown"]);
+    assert!(e.reasons.iter().all(|reason| match reason {
+        DependencyReason::RuntimeValueUnknown {
+            source: RuntimeValueSource::ContextObject,
+            name: Some(name),
+            ..
+        } => name == "dbt.type_string" || name == "dbt.concat",
+        DependencyReason::BundledMacro { .. } => true,
+        _ => false,
+    }));
 }
 
 /// The wrapper dispatches in the `dbt` namespace, so the root project's
@@ -1972,10 +2025,17 @@ fn bundled_dbt_macros_follow_the_root_project_overrides() {
         &HashMap::new(),
     );
     assert_eq!(ref_names(&e), ["root_concat", "root_default"]);
-    assert_eq!(codes(&e), ["unsupported_dispatch"]);
-    assert!(e.reasons.iter().all(|reason| matches!(reason,
-        DependencyReason::UnsupportedDispatch { name: Some(name), namespace: Some(namespace), .. }
-            if name == "type_int" && namespace == "dbt")));
+    // dbt.concat() dispatches past the root concat() to the bundled macros.
+    assert_eq!(codes(&e), ["bundled_macro", "unsupported_dispatch"]);
+    assert!(e.reasons.iter().all(|reason| match reason {
+        DependencyReason::UnsupportedDispatch {
+            name: Some(name),
+            namespace: Some(namespace),
+            ..
+        } => name == "type_int" && namespace == "dbt",
+        DependencyReason::BundledMacro { macro_name, .. } => macro_name == "concat",
+        _ => false,
+    }));
 }
 
 #[test]

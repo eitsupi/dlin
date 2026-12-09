@@ -457,7 +457,16 @@ impl<'a> Interp<'a> {
                     };
                 }
                 // An audited implementation renders its arguments into a
-                // SQL fragment that depends on the adapter.
+                // SQL fragment that depends on the adapter. Reaching it is a
+                // reason of its own, since the audit holds for one revision
+                // of dbt Fusion only. The conditions of the path are not
+                // recorded with it: they select no dependency here.
+                self.rec
+                    .add_causes(&Causes::one(DependencyReason::BundledMacro {
+                        namespace: "dbt".to_string(),
+                        macro_name: name.to_string(),
+                        at: self.site(span),
+                    }));
                 let values: Vec<AValue> = args
                     .into_iter()
                     .chain(kwargs.into_iter().map(|(_, value)| value))
