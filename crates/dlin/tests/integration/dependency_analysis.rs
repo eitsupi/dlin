@@ -33,7 +33,7 @@ fn project() -> tempfile::TempDir {
         ),
         (
             "models/downstream_types.sql",
-            "select cast(id as {{ dbt.type_string() }}) from {{ ref('upstream_a') }}\n",
+            "select cast(id as {{ dbt.type_numeric() }}) from {{ ref('upstream_a') }}\n",
         ),
         (
             "models/missing_user_1.sql",
@@ -329,7 +329,7 @@ fn impact_excludes_generic_tests_by_default() {
         ("models/upstream.sql", "select 1 as id"),
         (
             "models/with_macro.sql",
-            "select cast(1 as {{ dbt.type_string() }}) as id",
+            "select cast(1 as {{ dbt.type_numeric() }}) as id",
         ),
         (
             "models/schema.yml",
@@ -681,7 +681,7 @@ fn namespaced_gaps_project(extra: &[(&str, &str)]) -> tempfile::TempDir {
         ("models/leaf.sql", "select 1 as id\n"),
         (
             "models/typed.sql",
-            "select cast(1 as {{ dbt.type_string() }}) as id\n",
+            "select cast(1 as {{ dbt.type_numeric() }}) as id\n",
         ),
         (
             "models/dispatched.sql",
@@ -752,6 +752,30 @@ fn accept_gap_judges_each_report_without_changing_the_exploration() {
             {"kind": "reason", "code": "unsupported_macro_namespace", "namespace": "dbt"},
         ])
     );
+}
+
+/// A call that reaches the bundled implementations of an audited dbt macro
+/// keeps its own gap: the audit holds for one revision of dbt Fusion, so it
+/// can be accepted but proves nothing. A namespace rule for `dbt` does not
+/// accept it.
+#[test]
+fn accept_gap_takes_bundled_dbt_macros_by_their_own_code() {
+    let tmp = small_project(&[
+        ("models/leaf.sql", "select 1 as id\n"),
+        (
+            "models/typed.sql",
+            "select cast(1 as {{ dbt.type_string() }}) as id\n",
+        ),
+    ]);
+    let policy = |rules: &[&str]| {
+        let report = impact_json(tmp.path(), &["leaf"], rules).remove(0);
+        assert_eq!(report["impacted_nodes"], serde_json::json!([]));
+        assert_eq!(report["proves_no_impact"], false);
+        report["policy"]["acceptable"].as_bool().unwrap()
+    };
+    assert!(!policy(&[]));
+    assert!(!policy(&["unsupported_macro_namespace:dbt"]));
+    assert!(policy(&["bundled_macro:dbt"]));
 }
 
 /// The same rules can accept the gaps of one input and not another.

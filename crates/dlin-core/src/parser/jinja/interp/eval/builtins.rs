@@ -418,6 +418,71 @@ impl<'a> Interp<'a> {
                 Ok(AValue::Unknown(causes))
             }
             Builtin::RaiseCompilerError => Err(Signal::Abort),
+            Builtin::DbtMacro(name) | Builtin::DbtMacroImplementation(name) => {
+                let keywords: Vec<&str> = kwargs.iter().map(|(key, _)| key.as_ref()).collect();
+                let binds = super::super::builtin_macros::lookup(name)
+                    .is_some_and(|entry| entry.binds(args.len(), &keywords));
+                if !binds {
+                    let causes = self.unsupported(format!("arguments of dbt.{name}"), span);
+                    self.record_used(st, &causes);
+                    return Ok(AValue::Unknown(causes));
+                }
+                if matches!(builtin, Builtin::DbtMacro(_)) {
+                    // The wrapper binds its parameters and passes them on
+                    // positionally: `adapter.dispatch(name, 'dbt')(field)`.
+                    let params = super::super::builtin_macros::lookup(name)
+                        .map_or(&[][..], |entry| entry.params);
+                    let mut keywords: Vec<_> = kwargs.into_iter().collect();
+                    let mut positional = args;
+                    for param in &params[positional.len()..] {
+                        if let Some(index) =
+                            keywords.iter().position(|(key, _)| key.as_ref() == *param)
+                        {
+                            positional.push(keywords.remove(index).1);
+                        }
+                    }
+                    return match self.library.dispatch(name, "dbt") {
+                        Some(callee) => {
+                            self.call_value(st, callee, positional, Vec::new(), None, call)
+                        }
+                        None => {
+                            let causes = Causes::one(DependencyReason::UnsupportedDispatch {
+                                name: Some(name.to_string()),
+                                namespace: Some("dbt".to_string()),
+                                at: self.site(span),
+                            });
+                            self.record_used(st, &causes);
+                            Ok(AValue::Unknown(causes))
+                        }
+                    };
+                }
+                // An audited implementation renders its arguments into a
+                // SQL fragment that depends on the adapter. Reaching it is a
+                // reason of its own, since the audit holds for one revision
+                // of dbt Fusion only. The conditions of the path are not
+                // recorded with it: they select no dependency here.
+                self.rec
+                    .add_causes(&Causes::one(DependencyReason::BundledMacro {
+                        namespace: "dbt".to_string(),
+                        macro_name: name.to_string(),
+                        at: self.site(span),
+                    }));
+                let values: Vec<AValue> = args
+                    .into_iter()
+                    .chain(kwargs.into_iter().map(|(_, value)| value))
+                    .collect();
+                let own = self.runtime(
+                    RuntimeValueSource::ContextObject,
+                    Some(format!("dbt.{name}")),
+                    span,
+                );
+                Ok(AValue::Unknown(
+                    match self.freeze_all_shared(st, &values, span) {
+                        Ok(_) => own,
+                        Err(causes) => own.union(&causes),
+                    },
+                ))
+            }
         }
     }
 

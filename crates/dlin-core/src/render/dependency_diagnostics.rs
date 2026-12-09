@@ -493,6 +493,19 @@ fn describe(reason: &NodeDependencyReason) -> (String, &'static str, &'static st
             "check that the macro and the macros it calls read no ref() or source(), \
              and that no argument, branch or dispatch inside it selects a dependency",
         ),
+        R::BundledMacro {
+            namespace,
+            macro_name,
+            ..
+        } => (
+            format!(
+                "{namespace}.{macro_name}() reaches the implementations dbt bundles, \
+                 audited for one revision of dbt Fusion only"
+            ),
+            MAY_OMIT,
+            "if the project runs on another version of dbt or another adapter, \
+             check that the implementation it selects reads no ref() or source()",
+        ),
         R::PackageNotInstalled { namespace, .. } => (
             format!("declared package '{namespace}' is not installed"),
             MAY_OMIT_OR_ADD,

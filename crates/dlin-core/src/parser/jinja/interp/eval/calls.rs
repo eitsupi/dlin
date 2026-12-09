@@ -181,6 +181,14 @@ impl<'a> Interp<'a> {
         let span = call.span;
         match callee {
             AValue::Macro(def) => self.invoke(st, def, args, kwargs, caller, span),
+            AValue::Builtin(Builtin::DbtMacro(name) | Builtin::DbtMacroImplementation(name))
+                if caller.is_some() =>
+            {
+                let causes = self.unsupported(format!("call block of dbt.{name}"), span);
+                self.record_used(st, &causes);
+                st.clobber_reachable(args.iter().chain(kwargs.iter().map(|(_, v)| v)), &causes);
+                Ok(AValue::Unknown(causes))
+            }
             AValue::Builtin(builtin) => self.builtin(st, builtin, args, kwargs, call),
             AValue::Unknown(causes) => {
                 // The callee is chosen by an unknown value.

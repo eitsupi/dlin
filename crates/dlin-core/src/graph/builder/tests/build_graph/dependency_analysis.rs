@@ -1106,7 +1106,7 @@ sources:
 {% macro default__pick() %}{{ ref('package_input') }}{% endmacro %}
 {% macro duckdb__pick() %}{{ ref('wrong') }}{% endmacro %}
 {% macro default__ordered() %}{{ ref('package_input') }}{% endmacro %}
-{% macro internal() %}{{ type_string() }}{% endmacro %}
+{% macro internal() %}{{ type_numeric() }}{% endmacro %}
 "#,
     );
     write("models/local.sql", r#"{{ pkg.local() }}"#);
@@ -1128,7 +1128,7 @@ sources:
     );
     write(
         "models/internal.sql",
-        r#"{{ pkg.internal() }} {{ adapter.dispatch('type_string', 'dbt')() }}"#,
+        r#"{{ pkg.internal() }} {{ adapter.dispatch('type_numeric', 'dbt')() }}"#,
     );
 
     for (config, picked, ordered) in [
@@ -1242,6 +1242,85 @@ dispatch:
         assert_eq!(
             graph.edge_count(),
             2 + usize::from(picked.is_some()) + usize::from(ordered.is_some())
+        );
+    }
+}
+
+/// A `dbt` macro in the catalog reaches the bundled implementations only
+/// through the search order of the `dbt` namespace, and only when the root
+/// project is not itself named `dbt`.
+#[test]
+fn bundled_dbt_macros_follow_the_dbt_dispatch_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("packages.yml", r#"packages: [{package: org/pkg}]"#);
+    write("dbt_packages/pkg/dbt_project.yml", r#"name: pkg"#);
+    write(
+        "dbt_packages/pkg/macros/types.sql",
+        r#"{% macro default__type_string() %}{{ ref('from_pkg') }}{% endmacro %}"#,
+    );
+    write("models/from_pkg.sql", r#"select 1"#);
+    write(
+        "models/typed.sql",
+        r#"select cast(1 as {{ dbt.type_string() }})"#,
+    );
+    // The reason a call leaves, and whether pkg's ref is an edge.
+    for (name, config, reason, edge) in [
+        ("root_project", "", Some("bundled_macro"), false),
+        (
+            "root_project",
+            "dispatch:\n  - macro_namespace: dbt\n    search_order: [root_project, dbt]\n",
+            Some("bundled_macro"),
+            false,
+        ),
+        (
+            "root_project",
+            "dispatch:\n  - macro_namespace: dbt\n    search_order: [pkg, dbt]\n",
+            None,
+            true,
+        ),
+        (
+            "root_project",
+            "dispatch:\n  - macro_namespace: dbt\n    search_order: [root_project]\n",
+            Some("unsupported_dispatch"),
+            false,
+        ),
+        (
+            "root_project",
+            "dispatch:\n  - macro_namespace: dbt\n    search_order: [dbt_bigquery, dbt]\n",
+            Some("unsupported_dispatch"),
+            false,
+        ),
+        ("dbt", "", Some("unsupported_macro_namespace"), false),
+    ] {
+        write("dbt_project.yml", &format!("name: {name}\n{config}"));
+        let project = DbtProject::load(root).unwrap();
+        let files = discover_files(&project.resolve_paths(root)).unwrap();
+        let report = build_graph_report_with_macro_resolution(
+            root,
+            &files,
+            &project.vars,
+            &project.macro_resolution(root),
+        )
+        .unwrap();
+        let graph = report.graph();
+        let result = analysis(graph, "model.typed");
+        match reason {
+            None => assert_eq!(result, complete(), "{name}: {config}"),
+            Some(reason) => {
+                assert_eq!(result["unresolved"][0]["type"], reason, "{name}: {config}");
+                assert_eq!(result["unresolved"].as_array().unwrap().len(), 1);
+            }
+        }
+        assert_eq!(
+            has_edge(graph, "model.from_pkg", "model.typed"),
+            edge,
+            "{name}: {config}"
         );
     }
 }

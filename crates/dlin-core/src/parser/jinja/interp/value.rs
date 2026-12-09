@@ -102,6 +102,12 @@ pub(crate) enum Builtin {
     Unmodelled(&'static str),
     Dispatch,
     RaiseCompilerError,
+    /// The wrapper of a `dbt` macro in the catalog (`dbt.type_string`):
+    /// dispatches its name in the `dbt` namespace.
+    DbtMacro(&'static str),
+    /// The bundled implementations of a `dbt` macro in the catalog, reached
+    /// through the dispatch of its wrapper.
+    DbtMacroImplementation(&'static str),
 }
 
 /// A dbt context object, such as `target` or `adapter`.

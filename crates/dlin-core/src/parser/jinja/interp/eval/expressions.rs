@@ -612,7 +612,7 @@ impl<'a> Interp<'a> {
                     path: Arc::from(root),
                 }));
             }
-            _ => return None,
+            _ => return self.library.bundled_global(name),
         };
         Some(AValue::Builtin(builtin))
     }
