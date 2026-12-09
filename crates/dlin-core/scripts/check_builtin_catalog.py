@@ -12,10 +12,11 @@ assumptions of its audit, when moving to another revision:
   `<prefix>__<name>` macro, are the audited ones, each defined once;
 - each of them takes the entry's parameters, all required;
 - the wrapper is exactly `{{ return(adapter.dispatch('<name>', 'dbt')(<params>)) }}`;
-- the Jinja in each implementation uses only its parameters, `return`,
-  `api.Column.translate_type`, `dbt.default__<name>`, the `join` and
-  `length` filters, and `if`/`else`. Anything else, such as `ref`,
-  `builtins`, `set` or `caller`, fails.
+- the Jinja in each implementation only renders its parameters: it calls
+  nothing but `api.Column.translate_type` and `dbt.default__<name>`
+  (possibly through `return`), and uses only the `join` and `length` filters
+  and `if`/`else`. Anything else, such as `ref`, `builtins`, `set`,
+  `caller`, `return(field)` or calling a parameter, fails.
 
 It exits with 1 and lists the failures. Audit each one again, update the
 catalog (or drop the entry), and set FUSION_REVISION to the checkout's
@@ -42,9 +43,32 @@ IGNORED = re.compile(
     re.DOTALL,
 )
 TAG = re.compile(r"\{\{[-+]?(.*?)[-+]?\}\}|\{%[-+]?(.*?)[-+]?%\}", re.DOTALL)
-STRING = re.compile(r"'[^'\\]*'|\"[^\"\\]*\"")
-TOKEN = re.compile(r"\s+|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\d+|[|()\[\],<>=!]")
-KEYWORDS = {"return", "api.Column.translate_type", "join", "length", "if", "else", "endif"}
+TOKEN = re.compile(
+    r"\s*(?:(?P<string>'[^'\\]*'|\"[^\"\\]*\")"
+    r"|(?P<name>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)"
+    r"|(?P<number>\d+)"
+    r"|(?P<punct>[|()\[\],<>=!]))"
+)
+# What the Jinja of an implementation may name, besides its parameters.
+KEYWORDS = {"if", "else", "endif"}
+FILTERS = {"join", "length"}
+
+
+def tokens(text):
+    """The tokens of a tag, as `(kind, value)`, with string literals unquoted;
+    None if the tag holds anything else."""
+    found = []
+    position = 0
+    text = text.strip()
+    while position < len(text):
+        match = TOKEN.match(text, position)
+        if match is None or match.end() == position:
+            return None
+        kind = match.lastgroup
+        value = match.group(kind)
+        found.append((kind, value[1:-1] if kind == "string" else value))
+        position = match.end()
+    return found
 
 
 def package_name(project_file):
@@ -90,28 +114,59 @@ def catalog():
 
 
 def wrapper_problem(name, params, body):
-    expected = f"{{{{return(adapter.dispatch('{name}','dbt')({','.join(params)}))}}}}"
-    actual = re.sub(r"\s+", "", body).replace("{{-", "{{").replace("-}}", "}}")
-    if actual != expected:
+    tags = list(TAG.finditer(body))
+    expected = (
+        [("name", "return"), ("punct", "("), ("name", "adapter.dispatch"), ("punct", "(")]
+        + [("string", name), ("punct", ","), ("string", "dbt"), ("punct", ")"), ("punct", "(")]
+        + [token for index, param in enumerate(params) for token in
+           ([("punct", ",")] if index else []) + [("name", param)]]
+        + [("punct", ")"), ("punct", ")")]
+    )
+    if (
+        len(tags) != 1
+        or body.strip() != tags[0].group(0)
+        or tags[0].group(1) is None
+        or tokens(tags[0].group(1)) != expected
+    ):
         return "the wrapper does not only dispatch its parameters positionally"
     return None
 
 
 def implementation_problem(name, params, body):
-    allowed = KEYWORDS | set(params) | {f"dbt.default__{name}"}
+    """Whether the Jinja of an implementation does more than render its
+    parameters: it may call only `api.Column.translate_type`, the
+    `dbt.default__<name>` implementation and `return` of one of them, and use
+    the `join` and `length` filters and `if`/`else`."""
+    calls = {"api.Column.translate_type", f"dbt.default__{name}"}
     for match in TAG.finditer(body):
-        tag = STRING.sub("''", match.group(1) or match.group(2) or "")
-        tag = tag.replace("''", "")
-        position = 0
-        while position < len(tag):
-            token = TOKEN.match(tag, position)
-            if token is None:
-                return f"unexpected {tag[position:position + 20]!r} in {match.group(0)!r}"
-            word = token.group(0)
-            if word[0].isalpha() or word[0] == "_":
-                if word not in allowed:
-                    return f"uses {word!r} in {match.group(0)!r}"
-            position = token.end()
+        tag = match.group(1) if match.group(1) is not None else match.group(2)
+        found = tokens(tag)
+        if found is None:
+            return f"unexpected syntax in {match.group(0)!r}"
+        for index, (kind, value) in enumerate(found):
+            before = found[index - 1] if index else None
+            after = found[index + 1] if index + 1 < len(found) else None
+            called = after == ("punct", "(")
+            if kind == "punct" and value == "(" and before is not None:
+                if before[0] in ("string", "number") or before[1] in (")", "]"):
+                    return f"calls a value in {match.group(0)!r}"
+            if kind != "name":
+                continue
+            if value == "return":
+                following = found[index + 2] if index + 2 < len(found) else None
+                if not called or following is None or following[1] not in calls:
+                    return f"returns something else in {match.group(0)!r}"
+            elif value in calls:
+                if not called:
+                    return f"uses {value!r} without calling it in {match.group(0)!r}"
+            elif value in FILTERS:
+                if before != ("punct", "|"):
+                    return f"uses {value!r} other than as a filter in {match.group(0)!r}"
+            elif value in params or value in KEYWORDS:
+                if called:
+                    return f"calls {value!r} in {match.group(0)!r}"
+            else:
+                return f"uses {value!r} in {match.group(0)!r}"
     return None
 
 
