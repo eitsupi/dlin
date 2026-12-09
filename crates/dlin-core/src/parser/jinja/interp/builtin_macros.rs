@@ -3,18 +3,22 @@
 //! dbt Fusion bundles the macros of dbt-adapters (the `dbt` package) and of
 //! each adapter. dlin has no copy of them.
 //!
-//! Each entry of [`CATALOG`] is a `dbt` macro whose wrapper only calls
-//! `adapter.dispatch(name, 'dbt')`, and whose bundled implementations, for
-//! every adapter, were audited at `FUSION_REVISION`: they read no `ref()`,
-//! `source()`, `var()` or warehouse state, call no macro outside the
-//! catalog, and only render their arguments into a SQL fragment. A call that
-//! resolves to them evaluates its arguments as usual and returns an unknown
-//! SQL fragment, which is not a reason while it is only rendered.
+//! Each entry of [`CATALOG`] is a `dbt` macro of the dbt Fusion revision
+//! `FUSION_REVISION`, audited for every adapter: its wrapper passes its
+//! parameters positionally to `adapter.dispatch(name, 'dbt')`, and its
+//! bundled implementations add no model dependency. They read no `ref()`,
+//! `source()`, `var()` or warehouse state, and only render their arguments
+//! into a SQL fragment. A call that resolves to them evaluates its arguments
+//! as usual and returns an unknown SQL fragment, which is not a reason while
+//! it is only rendered.
 //!
-//! To move to another revision, run `scripts/check_builtin_catalog.py`
-//! on a checkout of it. It lists the bundled packages and every definition
-//! an entry can select, and fails until each new or changed definition is
-//! audited and recorded here.
+//! The catalog covers these few macros only. It is not a proof for internal
+//! macros in general.
+//!
+//! When moving to another revision, run `scripts/check_builtin_catalog.py`
+//! on a checkout of it. It guards the assumptions above, and fails on a new,
+//! gone or duplicated definition, or one outside the narrow forms the audit
+//! accepted, until it is audited again.
 
 /// The revision of https://github.com/dbt-labs/dbt-core the catalog was
 /// audited at.
@@ -47,13 +51,10 @@ pub(crate) struct BuiltinMacro {
     /// The parameters of the wrapper and of every implementation, all
     /// required.
     pub(crate) params: &'static [&'static str],
-    /// The audited definitions, as `(package, name, digest)`, where the
-    /// digest is the first 16 hex digits of the SHA-256 of the definition
-    /// block as written: the wrapper, every `<prefix>__<name>`
-    /// implementation, and the macros they call. The check script reads
-    /// these rows.
+    /// The audited definitions, as `(package, name)`: the wrapper and every
+    /// `<prefix>__<name>` implementation. The check script reads these rows.
     #[cfg_attr(not(test), allow(dead_code))]
-    audited: &'static [(&'static str, &'static str, &'static str)],
+    audited: &'static [(&'static str, &'static str)],
 }
 
 pub(crate) const CATALOG: &[BuiltinMacro] = &[
@@ -61,49 +62,46 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
         name: "concat",
         params: &["fields"],
         audited: &[
-            ("dbt", "concat", "f3ddc39b7d3fe024"),
-            ("dbt", "default__concat", "2994d6ea7d1a4f24"),
-            ("dbt_fabric", "fabric__concat", "57050272c58b9411"),
-            ("dbt_fabricspark", "fabricspark__concat", "27ecee9773b77689"),
-            ("dbt_spark", "spark__concat", "bbf5acadb9363529"),
+            ("dbt", "concat"),
+            ("dbt", "default__concat"),
+            ("dbt_fabric", "fabric__concat"),
+            ("dbt_fabricspark", "fabricspark__concat"),
+            ("dbt_spark", "spark__concat"),
         ],
     },
     BuiltinMacro {
         name: "hash",
         params: &["field"],
         audited: &[
-            ("dbt", "default__hash", "25f3af4fb9b55091"),
-            ("dbt", "hash", "591e113764ef65c7"),
+            ("dbt", "default__hash"),
+            ("dbt", "hash"),
             // Calls dbt.default__hash.
-            ("dbt_bigquery", "bigquery__hash", "48021a9fedbc91e9"),
-            ("dbt_clickhouse", "clickhouse__hash", "80c8e8ca7165cc50"),
-            ("dbt_exasol", "exasol__hash", "f932e027722565a6"),
-            ("dbt_fabric", "fabric__hash", "f4a8f721bf0b2ba2"),
+            ("dbt_bigquery", "bigquery__hash"),
+            ("dbt_clickhouse", "clickhouse__hash"),
+            ("dbt_exasol", "exasol__hash"),
+            ("dbt_fabric", "fabric__hash"),
         ],
     },
     BuiltinMacro {
         name: "type_int",
         params: &[],
-        audited: &[
-            ("dbt", "default__type_int", "322a1158ffa9f6c4"),
-            ("dbt", "type_int", "04dd40efec9f9e72"),
-        ],
+        audited: &[("dbt", "default__type_int"), ("dbt", "type_int")],
     },
     BuiltinMacro {
         name: "type_string",
         params: &[],
         audited: &[
-            ("dbt", "default__type_string", "6b516f179df42cca"),
-            ("dbt", "type_string", "4b95329a796c768e"),
-            ("dbt_exasol", "exasol__type_string", "20f8dab6933385ed"),
+            ("dbt", "default__type_string"),
+            ("dbt", "type_string"),
+            ("dbt_exasol", "exasol__type_string"),
         ],
     },
     BuiltinMacro {
         name: "type_timestamp",
         params: &[],
         audited: &[
-            ("dbt", "default__type_timestamp", "99c030c45fefe766"),
-            ("dbt", "type_timestamp", "81779b576cf1609e"),
+            ("dbt", "default__type_timestamp"),
+            ("dbt", "type_timestamp"),
         ],
     },
 ];

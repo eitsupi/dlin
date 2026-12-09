@@ -3,21 +3,27 @@
 Usage: python3 check_builtin_catalog.py <dbt-core checkout>
 
 The checkout is https://github.com/dbt-labs/dbt-core. The script reads the
-catalog in src/parser/jinja/interp/builtin_macros.rs and compares it with the
-macros the checkout bundles:
+catalog in src/parser/jinja/interp/builtin_macros.rs and guards the
+assumptions of its audit, when moving to another revision:
 
-- the bundled packages, by the name in each dbt_project.yml;
-- for each catalog entry, every definition it can select: the wrapper and
-  every `<prefix>__<name>` macro, with the digest of its block as written.
+- the bundled packages, by the name in each dbt_project.yml, are the ones
+  the catalog lists;
+- for each entry, the definitions it can select, the wrapper and every
+  `<prefix>__<name>` macro, are the audited ones, each defined once;
+- each of them takes the entry's parameters, all required;
+- the wrapper is exactly `{{ return(adapter.dispatch('<name>', 'dbt')(<params>)) }}`;
+- the Jinja in each implementation uses only its parameters, `return`,
+  `api.Column.translate_type`, `dbt.default__<name>`, the `join` and
+  `length` filters, and `if`/`else`. Anything else, such as `ref`,
+  `builtins`, `set` or `caller`, fails.
 
-It exits with 1 and lists the differences when a definition is new, changed
-or gone. Audit each one, record it in the catalog (or drop the entry), and
-set FUSION_REVISION to the checkout's revision. Macros the audited
-definitions call, such as dbt.default__hash, are listed in the catalog but
-not found by this script: check them by reading the definitions.
+It exits with 1 and lists the failures. Audit each one again, update the
+catalog (or drop the entry), and set FUSION_REVISION to the checkout's
+revision. The check is a guard for these few macros, not a proof of what an
+arbitrary macro does.
 """
 
-import hashlib
+import collections
 import pathlib
 import re
 import subprocess
@@ -27,7 +33,7 @@ ASSETS = "crates/dbt-loader/src/dbt_macro_assets"
 CATALOG = pathlib.Path(__file__).parent.parent / "src/parser/jinja/interp/builtin_macros.rs"
 
 MACRO = re.compile(
-    r"\{%[-+]?\s*macro\s+(\w+)\s*\(.*?\{%[-+]?\s*endmacro\s*[-+]?%\}",
+    r"\{%[-+]?\s*macro\s+(\w+)\s*\((.*?)\)\s*[-+]?%\}(.*?)\{%[-+]?\s*endmacro\s*[-+]?%\}",
     re.DOTALL,
 )
 # Comments and raw blocks define nothing.
@@ -35,6 +41,10 @@ IGNORED = re.compile(
     r"\{#.*?#\}|\{%[-+]?\s*raw\s*[-+]?%\}.*?\{%[-+]?\s*endraw\s*[-+]?%\}",
     re.DOTALL,
 )
+TAG = re.compile(r"\{\{[-+]?(.*?)[-+]?\}\}|\{%[-+]?(.*?)[-+]?%\}", re.DOTALL)
+STRING = re.compile(r"'[^'\\]*'|\"[^\"\\]*\"")
+TOKEN = re.compile(r"\s+|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\d+|[|()\[\],<>=!]")
+KEYWORDS = {"return", "api.Column.translate_type", "join", "length", "if", "else", "endif"}
 
 
 def package_name(project_file):
@@ -45,9 +55,9 @@ def package_name(project_file):
 
 
 def bundled(checkout):
-    """The bundled packages and every macro definition of each."""
+    """The bundled packages, and `(package, name) -> [(params, body)]`."""
     packages = set()
-    definitions = []
+    definitions = collections.defaultdict(list)
     for package_dir in sorted((checkout / ASSETS).iterdir()):
         project_file = package_dir / "dbt_project.yml"
         if not project_file.is_file():
@@ -57,57 +67,96 @@ def bundled(checkout):
         for path in sorted(package_dir.rglob("*.sql")):
             if "target" in path.relative_to(package_dir).parts:
                 continue
-            source = path.read_text()
-            # Blank them out, keeping offsets, to hash definitions as written.
-            masked = IGNORED.sub(lambda m: " " * len(m.group(0)), source)
-            for match in MACRO.finditer(masked):
-                block = source[match.start() : match.end()]
-                digest = hashlib.sha256(block.encode()).hexdigest()[:16]
-                definitions.append((package, match.group(1), digest))
+            source = IGNORED.sub("", path.read_text())
+            for match in MACRO.finditer(source):
+                name, params, body = match.groups()
+                params = [param.strip() for param in params.split(",") if param.strip()]
+                definitions[(package, name)].append((params, body))
     return packages, definitions
 
 
 def catalog():
-    """The bundled packages, and the audited definitions of each entry."""
+    """The bundled packages, and each entry's parameters and audited rows."""
     source = CATALOG.read_text()
     packages_block = re.search(r"BUNDLED_PACKAGES: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
     packages = set(re.findall(r'"(\w+)"', packages_block.group(1)))
     entries = {}
-    for name, body in re.findall(r'BuiltinMacro \{\s*name: "(\w+)",(.*?)\n    \},', source, re.DOTALL):
-        entries[name] = set(re.findall(r'\("(\w+)", "(\w+)", "([0-9a-f]{16})"\)', body))
+    pattern = r'BuiltinMacro \{\s*name: "(\w+)",\s*params: &\[(.*?)\],(.*?)\n    \},'
+    for name, params, body in re.findall(pattern, source, re.DOTALL):
+        params = re.findall(r'"(\w+)"', params)
+        audited = set(re.findall(r'\("(\w+)", "(\w+)"\)', body))
+        entries[name] = (params, audited)
     return packages, entries
+
+
+def wrapper_problem(name, params, body):
+    expected = f"{{{{return(adapter.dispatch('{name}','dbt')({','.join(params)}))}}}}"
+    actual = re.sub(r"\s+", "", body).replace("{{-", "{{").replace("-}}", "}}")
+    if actual != expected:
+        return "the wrapper does not only dispatch its parameters positionally"
+    return None
+
+
+def implementation_problem(name, params, body):
+    allowed = KEYWORDS | set(params) | {f"dbt.default__{name}"}
+    for match in TAG.finditer(body):
+        tag = STRING.sub("''", match.group(1) or match.group(2) or "")
+        tag = tag.replace("''", "")
+        position = 0
+        while position < len(tag):
+            token = TOKEN.match(tag, position)
+            if token is None:
+                return f"unexpected {tag[position:position + 20]!r} in {match.group(0)!r}"
+            word = token.group(0)
+            if word[0].isalpha() or word[0] == "_":
+                if word not in allowed:
+                    return f"uses {word!r} in {match.group(0)!r}"
+            position = token.end()
+    return None
 
 
 def main(path):
     checkout = pathlib.Path(path)
     revision = subprocess.run(
         ["git", "-C", str(checkout), "rev-parse", "HEAD"],
-        check=True,
         capture_output=True,
         text=True,
     ).stdout.strip()
-    print(f"dbt-labs/dbt-core {revision}")
+    print(f"dbt-labs/dbt-core {revision or '(not a git checkout)'}")
     packages, definitions = bundled(checkout)
     expected_packages, entries = catalog()
-    failed = False
+    failures = []
     for package in sorted(packages - expected_packages):
-        print(f"new bundled package: {package}")
-        failed = True
+        failures.append(f"new bundled package: {package}")
     for package in sorted(expected_packages - packages):
-        print(f"bundled package gone: {package}")
-        failed = True
-    for name, audited in sorted(entries.items()):
+        failures.append(f"bundled package gone: {package}")
+    for name, (params, audited) in sorted(entries.items()):
         candidates = {
-            row for row in definitions if row[1] == name or row[1].endswith(f"__{name}")
+            key for key in definitions if key[1] == name or key[1].endswith(f"__{name}")
         }
-        for row in sorted(candidates - audited):
-            print(f"{name}: not audited: {row}")
-            failed = True
-        for row in sorted(audited - set(definitions)):
-            print(f"{name}: changed or gone: {row}")
-            failed = True
-    print("differences found" if failed else "the catalog matches")
-    sys.exit(1 if failed else 0)
+        for key in sorted(candidates - audited):
+            failures.append(f"{name}: not audited: {key}")
+        for key in sorted(audited - candidates):
+            failures.append(f"{name}: gone: {key}")
+        for key in sorted(candidates & audited):
+            found = definitions[key]
+            if len(found) > 1:
+                failures.append(f"{name}: defined {len(found)} times: {key}")
+                continue
+            own_params, body = found[0]
+            if own_params != params:
+                failures.append(f"{name}: {key} takes {own_params}, not {params}")
+                continue
+            if key[1] == name:
+                problem = wrapper_problem(name, params, body)
+            else:
+                problem = implementation_problem(name, params, body)
+            if problem:
+                failures.append(f"{name}: {key}: {problem}")
+    for failure in failures:
+        print(failure)
+    print("audit again" if failures else "the catalog matches")
+    sys.exit(1 if failures else 0)
 
 
 if __name__ == "__main__":
