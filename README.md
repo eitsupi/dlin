@@ -448,44 +448,46 @@ On stderr, a command that builds the graph prints, once and before any filtering
 
 #### Using impact in CI
 
-To accept "no impact" only when it is proved, check every condition, not only an empty `impacted_nodes`. The proof covers only the report's `node_types`, which exclude tests by default; add `--node-type` if your check must cover tests too. The first definition rejects an exploration whose `status` and `gaps` disagree:
+To accept "no impact" only when it is proved, check `proves_no_impact`, not only an empty `impacted_nodes`. It requires an empty `impacted_nodes` and a complete model dependency exploration. The proof covers only the report's `node_types`, which exclude tests by default; add `--node-type` if your check must cover tests too, and check `node_types` so that a change of default cannot narrow your check:
 
 ```sh
 dlin impact orders -o json -q > impact.json && jq -e --arg id model.orders '
-  def consistent:
-    (.gaps | type == "array")
-    and ((.status == "complete" and (.gaps | length == 0))
-         or (.status == "incomplete" and (.gaps | length > 0)));
-  def model_explorations: [.exploration[] | select(.kind == "model_dependency")];
   length == 1
   and (.[0] | .source_node.unique_id == $id
-      and (.impacted_nodes | type == "array" and length == 0)
-      and (model_explorations | length > 0
-           and all(.[]; consistent and .status == "complete")))
+      and .node_types == ["model", "source", "seed", "snapshot", "exposure",
+                          "semantic_model", "metric", "saved_query"]
+      and .proves_no_impact == true)
 ' impact.json
 ```
 
-The MCP `proves_no_impact` field uses the same scope and requires a complete exploration. Checking `source_node.unique_id` catches an input that did not resolve to the node you meant; with several inputs, check each report. `impact` succeeds when at least one input is found and no input is ambiguous. Its exit code does not depend on completeness.
+The MCP `proves_no_impact` field has the same meaning. Checking `source_node.unique_id` catches an input that did not resolve to the node you meant; with several inputs, check that the reports are for exactly the inputs you expect, then check each one. `impact` succeeds when at least one input is found and no input is ambiguous. Its exit code does not depend on completeness.
 
-You may decide, after checking them, that some reasons do not hide a dependency in your project. To proceed despite them, accept a gap only when every one of its reasons matches a rule you have checked, and reject everything else, including reason and gap types you do not know. For example, to accept calls through the `dbt` namespace:
+You may decide, after checking them, that some reasons do not hide a dependency in your project. To proceed despite them, give each checked rule as `--accept-gap CODE:NAMESPACE`. A rule accepts the reasons of that `code` naming exactly that `namespace` (case-sensitive); `CODE` is one of `unsupported_macro_namespace`, `unsupported_dispatch`, `package_macro_unavailable` and `package_not_installed`. Each report then has a `policy`:
+
+```json
+"policy": {
+  "rules": [{"kind": "reason", "code": "unsupported_macro_namespace", "namespace": "dbt"}],
+  "acceptable": true,
+  "unaccepted_gaps": 0
+}
+```
+
+`acceptable` is true when every gap of the model dependency exploration is accepted. A gap is accepted only when every one of its reasons matches a rule. `unaccepted_gaps` counts the gaps that are not, and `rules` lists the rules applied, sorted and without duplicates, including those that matched nothing. A rule never accepts a skipped input, a missing package of the project (as opposed to a `package_not_installed` reason on a node), or a scope not assessed, so manifest mode is never acceptable. A report whose search did not run, as for an input that is an unresolved reference, is not acceptable either. The rules do not change `exploration` or `proves_no_impact`. For example, to proceed when nothing is reached and the only gaps are calls through the `dbt` namespace and dispatches to `dbt_date`:
 
 ```sh
-jq -e --arg id model.orders '
-  def consistent:
-    (.gaps | type == "array")
-    and ((.status == "complete" and (.gaps | length == 0))
-         or (.status == "incomplete" and (.gaps | length > 0)));
-  def accepted:
-    .type == "unresolved_dependencies"
-    and (.reasons | type == "array" and length > 0)
-    and all(.reasons[]; .type == "unsupported_macro_namespace" and .namespace == "dbt");
-  def model_explorations: [.exploration[] | select(.kind == "model_dependency")];
+dlin impact orders -o json -q \
+  --accept-gap unsupported_macro_namespace:dbt \
+  --accept-gap unsupported_dispatch:dbt_date > impact.json && jq -e --arg id model.orders '
   length == 1
   and (.[0] | .source_node.unique_id == $id
-      and (model_explorations | length > 0
-           and all(.[]; consistent and all(.gaps[]; accepted))))
+      and .node_types == ["model", "source", "seed", "snapshot", "exposure",
+                          "semantic_model", "metric", "saved_query"]
+      and (.impacted_nodes | length == 0)
+      and .policy.acceptable == true)
 ' impact.json
 ```
+
+MCP `get_impact` takes the same rules as `accept_gaps: [{"code": ..., "namespace": ...}]` and returns the same `policy`; check its `page.total` instead of the length of one page of `impacted_nodes`. Since MCP reads a manifest, its results are never acceptable.
 
 Accepting gaps is a decision to take the risk; it does not prove that the change has no impact. The `namespace` is the name written in the call, not the package that owns the macro, so a namespace alone does not make a call safe. Before accepting a rule, check that the macro and the macros it calls read no `ref()` or `source()`, and that no argument, branch or dispatch inside them selects a dependency.
 

@@ -11,8 +11,12 @@ use super::dependency::DependencyAnalysis;
 use super::exploration::{Exploration, ExplorationGap, ExplorationKind};
 use super::types::*;
 
+mod acceptance;
 mod exploration;
 
+pub use acceptance::{
+    AcceptGapError, GapAcceptance, NAMESPACED_REASON_CODES, PolicyRule, PolicyVerdict,
+};
 pub use exploration::{DependencyPolicy, NamespaceMatch, ReasonRule};
 
 /// Severity level of impact

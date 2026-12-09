@@ -81,6 +81,12 @@ expression: output
         "status": "complete",
         "gaps": []
       }
-    ]
+    ],
+    "policy": {
+      "rules": [],
+      "acceptable": true,
+      "unaccepted_gaps": 0
+    },
+    "proves_no_impact": false
   }
 ]

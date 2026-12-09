@@ -2,13 +2,16 @@ use std::io::{self, IsTerminal, Write};
 
 use colored::Colorize;
 
-use crate::graph::exploration::{ExplorationGap, ExplorationStatus};
-use crate::graph::impact::{ImpactReport, ImpactSeverity};
+use serde::Serialize;
+
+use crate::graph::exploration::{ExplorationGap, ExplorationKind, ExplorationStatus};
+use crate::graph::impact::{GapAcceptance, ImpactReport, ImpactSeverity, PolicyVerdict};
 
 /// Render impact report as colored text to stdout
-pub fn render_impact_text(report: &ImpactReport) {
+pub fn render_impact_text(report: &ImpactReport, acceptance: &GapAcceptance) {
     super::handle_stdout_result(render_impact_text_to_writer(
         report,
+        acceptance,
         &mut std::io::stdout().lock(),
     ));
 }
@@ -22,7 +25,11 @@ fn severity_color(severity: ImpactSeverity) -> colored::Color {
     }
 }
 
-pub fn render_impact_text_to_writer<W: Write>(report: &ImpactReport, w: &mut W) -> io::Result<()> {
+pub fn render_impact_text_to_writer<W: Write>(
+    report: &ImpactReport,
+    acceptance: &GapAcceptance,
+    w: &mut W,
+) -> io::Result<()> {
     writeln!(w)?;
     writeln!(
         w,
@@ -56,6 +63,7 @@ pub fn render_impact_text_to_writer<W: Write>(report: &ImpactReport, w: &mut W) 
     writeln!(w)?;
 
     write_exploration(report, w)?;
+    write_policy(report, acceptance, w)?;
 
     if !report.exposure_paths.is_empty() {
         writeln!(w, "{}", "Exposure Paths:".bold())?;
@@ -187,23 +195,90 @@ fn write_exploration<W: Write>(report: &ImpactReport, w: &mut W) -> io::Result<(
     Ok(())
 }
 
+/// Whether the report is acceptable under the caller's rules. Shown only
+/// when there are rules.
+fn write_policy<W: Write>(
+    report: &ImpactReport,
+    acceptance: &GapAcceptance,
+    w: &mut W,
+) -> io::Result<()> {
+    if acceptance.rules().is_empty() {
+        return Ok(());
+    }
+    let verdict = acceptance.evaluate(report);
+    let gaps: usize = report
+        .exploration()
+        .iter()
+        .filter(|exploration| exploration.kind() == ExplorationKind::ModelDependency)
+        .map(|exploration| exploration.gaps().len())
+        .sum();
+    let label = "Policy:".bold();
+    if report.exploration().is_empty() {
+        writeln!(
+            w,
+            "{label} {} (exploration did not run)",
+            "not acceptable".yellow().bold()
+        )?;
+    } else if verdict.acceptable && gaps == 0 {
+        writeln!(w, "{label} {} (no gap)", "acceptable".green())?;
+    } else if verdict.acceptable {
+        writeln!(
+            w,
+            "{label} {} (accepted {gaps} of {gaps} gap(s); not a proof of no impact)",
+            "acceptable".green()
+        )?;
+    } else {
+        writeln!(
+            w,
+            "{label} {} ({} of {gaps} gap(s) not accepted)",
+            "not acceptable".yellow().bold(),
+            verdict.unaccepted_gaps
+        )?;
+    }
+    writeln!(w)?;
+    Ok(())
+}
+
+/// A report as written to JSON, with the judgements of the caller's rules.
+#[derive(Serialize)]
+struct ImpactJson<'a> {
+    #[serde(flatten)]
+    report: &'a ImpactReport,
+    policy: PolicyVerdict<'a>,
+    proves_no_impact: bool,
+}
+
 /// Render impact reports as a JSON array to stdout.
 /// Pretty-prints when stdout is a terminal, compact otherwise.
-pub fn render_impact_json(reports: &[ImpactReport]) {
+pub fn render_impact_json(reports: &[ImpactReport], acceptance: &GapAcceptance) {
     let mut stdout = std::io::stdout().lock();
     let pretty = stdout.is_terminal();
-    super::handle_stdout_result(render_impact_json_to_writer(reports, &mut stdout, pretty));
+    super::handle_stdout_result(render_impact_json_to_writer(
+        reports,
+        acceptance,
+        &mut stdout,
+        pretty,
+    ));
 }
 
 pub fn render_impact_json_to_writer<W: Write>(
     reports: &[ImpactReport],
+    acceptance: &GapAcceptance,
     w: &mut W,
     pretty: bool,
 ) -> io::Result<()> {
+    let reports: Vec<_> = reports
+        .iter()
+        .map(|report| ImpactJson {
+            report,
+            policy: acceptance.evaluate(report),
+            proves_no_impact: report.proves_no_impact(),
+        })
+        .collect();
     if pretty {
-        serde_json::to_writer_pretty(&mut *w, reports).map_err(super::serde_io_error)?;
+        serde_json::to_writer_pretty(&mut *w, &reports).map_err(super::serde_io_error)?;
     } else {
-        serde_json::to_writer(&mut *w, reports).map_err(super::serde_io_error)?;
+        serde_json::to_writer(&mut *w, &reports).map_err(super::serde_io_error)?;
     }
     writeln!(w)?;
     Ok(())
@@ -279,7 +354,7 @@ mod tests {
     fn test_render_impact_text() {
         let report = make_report();
         let mut buf = Vec::new();
-        render_impact_text_to_writer(&report, &mut buf).unwrap();
+        render_impact_text_to_writer(&report, &GapAcceptance::default(), &mut buf).unwrap();
         let output = String::from_utf8(buf).unwrap();
 
         assert!(output.contains("Impact Analysis: stg_orders"));
@@ -295,7 +370,7 @@ mod tests {
     fn test_render_impact_json() {
         let report = make_report();
         let mut buf = Vec::new();
-        render_impact_json_to_writer(&[report], &mut buf, true).unwrap();
+        render_impact_json_to_writer(&[report], &GapAcceptance::default(), &mut buf, true).unwrap();
         let output = String::from_utf8(buf).unwrap();
 
         let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -334,7 +409,7 @@ mod tests {
             impacted_nodes: vec![],
         });
         let mut buf = Vec::new();
-        render_impact_text_to_writer(&report, &mut buf).unwrap();
+        render_impact_text_to_writer(&report, &GapAcceptance::default(), &mut buf).unwrap();
         let output = String::from_utf8(buf).unwrap();
         assert!(output.contains("Impact Analysis: isolated"));
         assert!(output.contains("Overall Severity: none"));
@@ -382,7 +457,7 @@ mod tests {
             }],
         });
         let mut buf = Vec::new();
-        render_impact_text_to_writer(&report, &mut buf).unwrap();
+        render_impact_text_to_writer(&report, &GapAcceptance::default(), &mut buf).unwrap();
         let output = String::from_utf8(buf).unwrap();
         assert!(output.contains("Impact Analysis: stg_payments"));
         assert!(output.contains("MEDIUM"));
@@ -396,7 +471,7 @@ mod tests {
         colored::control::set_override(false);
         let report = make_report();
         let mut buf = Vec::new();
-        render_impact_text_to_writer(&report, &mut buf).unwrap();
+        render_impact_text_to_writer(&report, &GapAcceptance::default(), &mut buf).unwrap();
         let output = String::from_utf8(buf).unwrap();
         insta::assert_snapshot!(output);
     }
@@ -405,7 +480,7 @@ mod tests {
     fn test_snapshot_impact_json() {
         let report = make_report();
         let mut buf = Vec::new();
-        render_impact_json_to_writer(&[report], &mut buf, true).unwrap();
+        render_impact_json_to_writer(&[report], &GapAcceptance::default(), &mut buf, true).unwrap();
         let output = String::from_utf8(buf).unwrap();
         insta::assert_snapshot!(output);
     }
@@ -429,7 +504,13 @@ mod tests {
             impacted_nodes: vec![],
         });
         let mut buf = Vec::new();
-        render_impact_json_to_writer(&[report1, report2], &mut buf, true).unwrap();
+        render_impact_json_to_writer(
+            &[report1, report2],
+            &GapAcceptance::default(),
+            &mut buf,
+            true,
+        )
+        .unwrap();
         let output = String::from_utf8(buf).unwrap();
 
         let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -443,7 +524,8 @@ mod tests {
     fn test_compact_impact_json_single_line() {
         let report = make_report();
         let mut buf = Vec::new();
-        render_impact_json_to_writer(&[report], &mut buf, false).unwrap();
+        render_impact_json_to_writer(&[report], &GapAcceptance::default(), &mut buf, false)
+            .unwrap();
         let output = String::from_utf8(buf).unwrap();
         let lines: Vec<&str> = output.trim_end().split('\n').collect();
         assert_eq!(lines.len(), 1, "compact JSON should be a single line");
@@ -453,7 +535,7 @@ mod tests {
     #[test]
     fn test_render_impact_json_empty() {
         let mut buf = Vec::new();
-        render_impact_json_to_writer(&[], &mut buf, true).unwrap();
+        render_impact_json_to_writer(&[], &GapAcceptance::default(), &mut buf, true).unwrap();
         let output = String::from_utf8(buf).unwrap();
 
         let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -522,7 +604,7 @@ mod tests {
         colored::control::set_override(false);
         let report = make_report_with_sql();
         let mut buf = Vec::new();
-        render_impact_text_to_writer(&report, &mut buf).unwrap();
+        render_impact_text_to_writer(&report, &GapAcceptance::default(), &mut buf).unwrap();
         let output = String::from_utf8(buf).unwrap();
         insta::assert_snapshot!(output);
     }
@@ -531,7 +613,7 @@ mod tests {
     fn test_snapshot_impact_json_with_sql() {
         let report = make_report_with_sql();
         let mut buf = Vec::new();
-        render_impact_json_to_writer(&[report], &mut buf, true).unwrap();
+        render_impact_json_to_writer(&[report], &GapAcceptance::default(), &mut buf, true).unwrap();
         let output = String::from_utf8(buf).unwrap();
         insta::assert_snapshot!(output);
     }
@@ -562,7 +644,7 @@ mod tests {
             impacted_nodes: vec![],
         });
         let mut buf = Vec::new();
-        render_impact_text_to_writer(&report, &mut buf).unwrap();
+        render_impact_text_to_writer(&report, &GapAcceptance::default(), &mut buf).unwrap();
         let output = String::from_utf8(buf).unwrap();
         assert!(output.contains("(truncated)"));
         assert!(output.contains("dlin graph stg_orders"));
@@ -571,7 +653,7 @@ mod tests {
     fn text(report: &ImpactReport) -> String {
         colored::control::set_override(false);
         let mut buf = Vec::new();
-        render_impact_text_to_writer(report, &mut buf).unwrap();
+        render_impact_text_to_writer(report, &GapAcceptance::default(), &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
     }
 

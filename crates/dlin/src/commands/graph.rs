@@ -416,6 +416,7 @@ fn collect_sql_contents(
 pub(crate) fn run_impact_command(
     raw_inputs: Vec<String>,
     node_types: Option<Vec<graph::types::NodeType>>,
+    acceptance: graph::impact::GapAcceptance,
     project_dir: &Path,
     output: &cli::ImpactOutputFormat,
     source: &SourceType,
@@ -483,10 +484,10 @@ pub(crate) fn run_impact_command(
     match output {
         cli::ImpactOutputFormat::Text => {
             for report in &reports {
-                render::impact::render_impact_text(report);
+                render::impact::render_impact_text(report, &acceptance);
             }
         }
-        cli::ImpactOutputFormat::Json => render::impact::render_impact_json(&reports),
+        cli::ImpactOutputFormat::Json => render::impact::render_impact_json(&reports, &acceptance),
     }
 
     Ok(())
