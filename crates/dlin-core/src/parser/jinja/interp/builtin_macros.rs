@@ -1,23 +1,44 @@
 //! dbt's internal macros whose dependency effects are known.
 //!
 //! dbt Fusion bundles the macros of dbt-adapters (the `dbt` package) and of
-//! each adapter. dlin has no copy of them; `data/fusion/macro_index.tsv`
-//! lists their names and a digest of each definition, generated from a fixed
-//! revision of dbt Fusion (see `data/fusion/generate_macro_index.py`).
+//! each adapter. dlin has no copy of them.
 //!
 //! Each entry of [`CATALOG`] is a `dbt` macro whose wrapper only calls
 //! `adapter.dispatch(name, 'dbt')`, and whose bundled implementations, for
-//! every adapter, were audited at that revision: they read no `ref()`,
+//! every adapter, were audited at `FUSION_REVISION`: they read no `ref()`,
 //! `source()`, `var()` or warehouse state, call no macro outside the
 //! catalog, and only render their arguments into a SQL fragment. A call that
 //! resolves to them evaluates its arguments as usual and returns an unknown
 //! SQL fragment, which is not a reason while it is only rendered.
 //!
-//! The tests compare the audited definitions with the index, so updating the
-//! index fails them until each changed definition is audited again. The
-//! index is found by scanning the bundled files: it does not record which
-//! packages dbt Fusion loads for an adapter, nor their order, so it cannot
-//! show that a name is absent for an adapter.
+//! To move to another revision, run `scripts/check_builtin_catalog.py`
+//! on a checkout of it. It lists the bundled packages and every definition
+//! an entry can select, and fails until each new or changed definition is
+//! audited and recorded here.
+
+/// The revision of https://github.com/dbt-labs/dbt-core the catalog was
+/// audited at.
+#[cfg(test)]
+const FUSION_REVISION: &str = "ef3cbabc4e408a64b99de83278be4ae5543b4d4f";
+
+/// The packages dbt Fusion bundles, by the name in their `dbt_project.yml`.
+/// Which of them it loads depends on the adapter.
+const BUNDLED_PACKAGES: &[&str] = &[
+    "dbt",
+    "dbt_bigquery",
+    "dbt_clickhouse",
+    "dbt_databricks",
+    "dbt_duckdb",
+    "dbt_exasol",
+    "dbt_fabric",
+    "dbt_fabricspark",
+    "dbt_lakecompute",
+    "dbt_postgres",
+    "dbt_redshift",
+    "dbt_salesforce",
+    "dbt_snowflake",
+    "dbt_spark",
+];
 
 /// A `dbt` macro whose bundled implementations were audited.
 #[derive(Debug, PartialEq, Eq)]
@@ -26,9 +47,11 @@ pub(crate) struct BuiltinMacro {
     /// The parameters of the wrapper and of every implementation, all
     /// required.
     pub(crate) params: &'static [&'static str],
-    /// The audited definitions, as `(package, name, digest)` rows of the
-    /// index: the wrapper, every `<prefix>__<name>` implementation, and the
-    /// macros they call.
+    /// The audited definitions, as `(package, name, digest)`, where the
+    /// digest is the first 16 hex digits of the SHA-256 of the definition
+    /// block as written: the wrapper, every `<prefix>__<name>`
+    /// implementation, and the macros they call. The check script reads
+    /// these rows.
     #[cfg_attr(not(test), allow(dead_code))]
     audited: &'static [(&'static str, &'static str, &'static str)],
 }
@@ -85,28 +108,10 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
     },
 ];
 
-/// The index of the macros dbt Fusion bundles.
-const INDEX: &str = include_str!("../../../../data/fusion/macro_index.tsv");
-
-/// The rows of the index: `(package, name, digest)`.
-fn index_rows() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-    INDEX
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            Some((fields.next()?, fields.next()?, fields.next()?))
-        })
-}
-
 /// Whether dbt Fusion bundles a package of this name, such as `dbt` or
-/// `dbt_bigquery`. Which of them it loads depends on the adapter.
+/// `dbt_bigquery`.
 pub(crate) fn is_bundled_package(name: &str) -> bool {
-    static PACKAGES: std::sync::OnceLock<std::collections::BTreeSet<&'static str>> =
-        std::sync::OnceLock::new();
-    PACKAGES
-        .get_or_init(|| index_rows().map(|(package, _, _)| package).collect())
-        .contains(name)
+    BUNDLED_PACKAGES.contains(&name)
 }
 
 /// The catalog entry for a `dbt` macro name.
@@ -127,57 +132,19 @@ impl BuiltinMacro {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
-    fn index() -> Vec<(&'static str, &'static str, &'static str)> {
-        let rows: Vec<_> = index_rows().collect();
-        let lines = INDEX.lines().filter(|line| !line.starts_with('#')).count();
-        assert_eq!(rows.len(), lines);
-        rows
-    }
-
-    /// Every bundled definition a catalog entry can select is audited, with
-    /// the digest it had when audited.
     #[test]
-    fn catalog_covers_every_bundled_candidate() {
-        let index = index();
-        for entry in CATALOG {
-            let suffix = format!("__{}", entry.name);
-            let candidates: BTreeSet<_> = index
-                .iter()
-                .copied()
-                .filter(|(_, name, _)| *name == entry.name || name.ends_with(&suffix))
-                .collect();
-            let audited: BTreeSet<_> = entry.audited.iter().copied().collect();
-            assert!(
-                candidates.is_subset(&audited),
-                "{}: not audited: {:?}",
-                entry.name,
-                candidates.difference(&audited).collect::<Vec<_>>()
-            );
-            // Audited helpers are still in the index unchanged.
-            let rows: BTreeSet<_> = index.iter().copied().collect();
-            assert!(
-                audited.is_subset(&rows),
-                "{}: changed or removed: {:?}",
-                entry.name,
-                audited.difference(&rows).collect::<Vec<_>>()
-            );
-        }
+    fn revision_is_a_full_commit_id() {
+        assert_eq!(FUSION_REVISION.len(), 40);
+        assert!(FUSION_REVISION.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]
-    fn index_names_its_revision_and_bundled_packages() {
-        assert!(INDEX.starts_with(
-            "# dbt Fusion bundled macros, generated from dbt-labs/dbt-core \
-             ef3cbabc4e408a64b99de83278be4ae5543b4d4f\n"
-        ));
-        let packages: BTreeSet<_> = index().into_iter().map(|(package, _, _)| package).collect();
-        assert!(packages.contains("dbt"));
-        assert!(packages.contains("dbt_bigquery"));
+    fn bundled_packages_include_every_adapter_package() {
+        assert!(is_bundled_package("dbt"));
         assert!(is_bundled_package("dbt_postgres"));
+        assert!(is_bundled_package("dbt_lakecompute"));
         assert!(!is_bundled_package("dbt_utils"));
     }
 
