@@ -210,6 +210,11 @@ impl MacroLibrary {
             .map(String::as_str)
             .chain(fallback.iter().copied());
         for package in search_order {
+            if package != "dbt" && super::builtin_macros::is_bundled_package(package) {
+                // Whether dbt Fusion treats it as bundled depends on the
+                // adapter.
+                return None;
+            }
             if package == "dbt" {
                 // Every bundled implementation of a catalog entry is
                 // audited, so whichever an adapter selects is known.

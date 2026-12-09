@@ -2010,3 +2010,16 @@ fn unqualified_bundled_dbt_macros_need_the_root_inventory() {
     let e = extract_dependencies("{{ type_string() }}", &library, &HashMap::new());
     assert_eq!(codes(&e), ["unresolved_call"]);
 }
+
+/// The wrapper passes its arguments on positionally, as dbt's does, so an
+/// override with other parameter names receives them.
+#[test]
+fn bundled_dbt_macro_wrappers_pass_arguments_positionally() {
+    let library = library(&[r#"
+{% macro default__hash(x='fallback') %}{{ ref(x) }}{{ ref(kwargs.get('field', 'none_left')) }}{% endmacro %}
+"#])
+    .with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies("{{ dbt.hash(field='wanted') }}", &library, &HashMap::new());
+    assert_eq!(ref_names(&e), ["none_left", "wanted"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}

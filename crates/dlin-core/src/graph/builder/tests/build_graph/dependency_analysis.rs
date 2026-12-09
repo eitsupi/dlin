@@ -1286,6 +1286,11 @@ fn bundled_dbt_macros_follow_the_dbt_dispatch_order() {
             "dispatch:\n  - macro_namespace: dbt\n    search_order: [root_project]\n",
             Err("unsupported_dispatch"),
         ),
+        (
+            "root_project",
+            "dispatch:\n  - macro_namespace: dbt\n    search_order: [dbt_bigquery, dbt]\n",
+            Err("unsupported_dispatch"),
+        ),
         ("dbt", "", Err("unsupported_macro_namespace")),
     ] {
         write("dbt_project.yml", &format!("name: {name}\n{config}"));

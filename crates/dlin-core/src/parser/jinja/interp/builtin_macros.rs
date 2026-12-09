@@ -14,7 +14,10 @@
 //! SQL fragment, which is not a reason while it is only rendered.
 //!
 //! The tests compare the audited definitions with the index, so updating the
-//! index fails them until each changed definition is audited again.
+//! index fails them until each changed definition is audited again. The
+//! index is found by scanning the bundled files: it does not record which
+//! packages dbt Fusion loads for an adapter, nor their order, so it cannot
+//! show that a name is absent for an adapter.
 
 /// A `dbt` macro whose bundled implementations were audited.
 #[derive(Debug, PartialEq, Eq)]
@@ -82,6 +85,30 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
     },
 ];
 
+/// The index of the macros dbt Fusion bundles.
+const INDEX: &str = include_str!("../../../../data/fusion/macro_index.tsv");
+
+/// The rows of the index: `(package, name, digest)`.
+fn index_rows() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    INDEX
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            Some((fields.next()?, fields.next()?, fields.next()?))
+        })
+}
+
+/// Whether dbt Fusion bundles a package of this name, such as `dbt` or
+/// `dbt_bigquery`. Which of them it loads depends on the adapter.
+pub(crate) fn is_bundled_package(name: &str) -> bool {
+    static PACKAGES: std::sync::OnceLock<std::collections::BTreeSet<&'static str>> =
+        std::sync::OnceLock::new();
+    PACKAGES
+        .get_or_init(|| index_rows().map(|(package, _, _)| package).collect())
+        .contains(name)
+}
+
 /// The catalog entry for a `dbt` macro name.
 pub(crate) fn lookup(name: &str) -> Option<&'static BuiltinMacro> {
     CATALOG.iter().find(|entry| entry.name == name)
@@ -104,23 +131,11 @@ mod tests {
 
     use super::*;
 
-    const INDEX: &str = include_str!("../../../../data/fusion/macro_index.tsv");
-
     fn index() -> Vec<(&'static str, &'static str, &'static str)> {
-        INDEX
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .map(|line| {
-                let mut fields = line.split('\t');
-                let row = (
-                    fields.next().unwrap(),
-                    fields.next().unwrap(),
-                    fields.next().unwrap(),
-                );
-                assert_eq!(fields.next(), None, "{line}");
-                row
-            })
-            .collect()
+        let rows: Vec<_> = index_rows().collect();
+        let lines = INDEX.lines().filter(|line| !line.starts_with('#')).count();
+        assert_eq!(rows.len(), lines);
+        rows
     }
 
     /// Every bundled definition a catalog entry can select is audited, with
@@ -162,6 +177,8 @@ mod tests {
         let packages: BTreeSet<_> = index().into_iter().map(|(package, _, _)| package).collect();
         assert!(packages.contains("dbt"));
         assert!(packages.contains("dbt_bigquery"));
+        assert!(is_bundled_package("dbt_postgres"));
+        assert!(!is_bundled_package("dbt_utils"));
     }
 
     #[test]

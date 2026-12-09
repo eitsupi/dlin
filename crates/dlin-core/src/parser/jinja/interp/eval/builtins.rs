@@ -428,9 +428,23 @@ impl<'a> Interp<'a> {
                     return Ok(AValue::Unknown(causes));
                 }
                 if matches!(builtin, Builtin::DbtMacro(_)) {
-                    // The wrapper returns `adapter.dispatch(name, 'dbt')(...)`.
+                    // The wrapper binds its parameters and passes them on
+                    // positionally: `adapter.dispatch(name, 'dbt')(field)`.
+                    let params = super::super::builtin_macros::lookup(name)
+                        .map_or(&[][..], |entry| entry.params);
+                    let mut keywords: Vec<_> = kwargs.into_iter().collect();
+                    let mut positional = args;
+                    for param in &params[positional.len()..] {
+                        if let Some(index) =
+                            keywords.iter().position(|(key, _)| key.as_ref() == *param)
+                        {
+                            positional.push(keywords.remove(index).1);
+                        }
+                    }
                     return match self.library.dispatch(name, "dbt") {
-                        Some(callee) => self.call_value(st, callee, args, kwargs, None, call),
+                        Some(callee) => {
+                            self.call_value(st, callee, positional, Vec::new(), None, call)
+                        }
                         None => {
                             let causes = Causes::one(DependencyReason::UnsupportedDispatch {
                                 name: Some(name.to_string()),
