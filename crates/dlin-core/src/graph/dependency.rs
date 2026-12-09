@@ -109,7 +109,8 @@ pub enum RuntimeValueSource {
     /// A value read from the node's configuration, such as `config.get()`.
     ConfigValue,
     /// Another object of the dbt context, such as `this`, `model`, `graph`
-    /// or `flags`.
+    /// or `flags`, or the SQL fragment a bundled dbt macro renders for the
+    /// adapter, such as `dbt.type_string`.
     ContextObject,
 }
 

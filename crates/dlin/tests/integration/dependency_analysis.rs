@@ -33,7 +33,7 @@ fn project() -> tempfile::TempDir {
         ),
         (
             "models/downstream_types.sql",
-            "select cast(id as {{ dbt.type_string() }}) from {{ ref('upstream_a') }}\n",
+            "select cast(id as {{ dbt.type_numeric() }}) from {{ ref('upstream_a') }}\n",
         ),
         (
             "models/missing_user_1.sql",
@@ -329,7 +329,7 @@ fn impact_excludes_generic_tests_by_default() {
         ("models/upstream.sql", "select 1 as id"),
         (
             "models/with_macro.sql",
-            "select cast(1 as {{ dbt.type_string() }}) as id",
+            "select cast(1 as {{ dbt.type_numeric() }}) as id",
         ),
         (
             "models/schema.yml",
@@ -681,7 +681,7 @@ fn namespaced_gaps_project(extra: &[(&str, &str)]) -> tempfile::TempDir {
         ("models/leaf.sql", "select 1 as id\n"),
         (
             "models/typed.sql",
-            "select cast(1 as {{ dbt.type_string() }}) as id\n",
+            "select cast(1 as {{ dbt.type_numeric() }}) as id\n",
         ),
         (
             "models/dispatched.sql",

@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+mod builtin_macros;
 mod convert;
 mod eval;
 mod ir;

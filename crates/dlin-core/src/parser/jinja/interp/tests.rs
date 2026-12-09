@@ -1914,3 +1914,99 @@ fn string_membership_preserves_nested_list_freeze_failures() {
             .all(|d| { d.outcome == DecisionOutcome::Accepted { conditional: true } })
     );
 }
+
+// ----- dbt's internal macros in the catalog -----------------------------
+
+/// Every form of a catalog call that reaches the bundled implementations
+/// renders an unknown SQL fragment; the dependencies of its arguments stay.
+#[test]
+fn bundled_dbt_macros_render_without_a_reason() {
+    let library = library(&[]).with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies(
+        r#"select cast(id as {{ dbt.type_string() }}), cast(t as {{ type_timestamp() }}),
+  {{ dbt.type_int() }}, {{ adapter.dispatch('type_int', 'dbt')() }},
+  {{ dbt.concat([ref('a'), source('raw', 'events')]) }}, {{ dbt.hash(field=ref('b')) }}
+{% set concat_later = dbt.concat %}{{ concat_later(['x']) }}"#,
+        &library,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["a", "b"]);
+    assert_eq!(e.sources.len(), 1);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+/// The result depends on the adapter, so using it to select a dependency is
+/// a reason, and it names no target.
+#[test]
+fn bundled_dbt_macro_results_used_as_dependencies_are_reasons() {
+    let library = library(&[]).with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies(
+        r#"{{ ref(dbt.type_string()) }}
+{% if dbt.concat(['a']) == 'a' %}{{ ref('conditional') }}{% endif %}"#,
+        &library,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["conditional"]);
+    assert_eq!(codes(&e), ["runtime_value_unknown"]);
+    assert!(e.reasons.iter().all(|reason| matches!(reason,
+        DependencyReason::RuntimeValueUnknown { source: RuntimeValueSource::ContextObject, name: Some(name), .. }
+            if name == "dbt.type_string" || name == "dbt.concat")));
+}
+
+/// The wrapper dispatches in the `dbt` namespace, so the root project's
+/// macros come first; a root macro named like the wrapper only replaces an
+/// unqualified call.
+#[test]
+fn bundled_dbt_macros_follow_the_root_project_overrides() {
+    let library = library(&[r#"
+{% macro default__type_string() %}{{ ref('root_default') }}{% endmacro %}
+{% macro bigquery__type_int() %}{{ ref('wrong') }}{% endmacro %}
+{% macro default__type_int() %}{{ ref('wrong') }}{% endmacro %}
+{% macro concat(fields) %}{{ ref('root_concat') }}{% endmacro %}
+"#])
+    .with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies(
+        r#"{{ dbt.type_string() }} {{ dbt.type_int() }}
+{{ concat(['x']) }} {{ dbt.concat(['x']) }}"#,
+        &library,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["root_concat", "root_default"]);
+    assert_eq!(codes(&e), ["unsupported_dispatch"]);
+    assert!(e.reasons.iter().all(|reason| matches!(reason,
+        DependencyReason::UnsupportedDispatch { name: Some(name), namespace: Some(namespace), .. }
+            if name == "type_int" && namespace == "dbt")));
+}
+
+#[test]
+fn bundled_dbt_macros_need_their_exact_arguments() {
+    let library = library(&[]).with_resolution(&root_macro_resolution(), false);
+    for (sql, code) in [
+        ("{{ dbt.type_string('x') }}", "unsupported_jinja_construct"),
+        ("{{ dbt.concat() }}", "unsupported_jinja_construct"),
+        (
+            "{{ dbt.concat(['a'], fields=['b']) }}",
+            "unsupported_jinja_construct",
+        ),
+        ("{{ dbt.hash(other='x') }}", "unsupported_jinja_construct"),
+        (
+            "{% call dbt.concat(['a']) %}x{% endcall %}",
+            "unsupported_jinja_construct",
+        ),
+        // Outside the catalog.
+        ("{{ dbt.type_numeric() }}", "unsupported_macro_namespace"),
+        ("{{ type_numeric() }}", "unresolved_call"),
+    ] {
+        let e = extract_dependencies(sql, &library, &HashMap::new());
+        assert_eq!(codes(&e), [code], "{sql}");
+    }
+}
+
+/// Without a complete inventory of the root project's macros, an
+/// unqualified name may be a root macro.
+#[test]
+fn unqualified_bundled_dbt_macros_need_the_root_inventory() {
+    let library = library(&[]).with_resolution(&root_macro_resolution(), true);
+    let e = extract_dependencies("{{ type_string() }}", &library, &HashMap::new());
+    assert_eq!(codes(&e), ["unresolved_call"]);
+}

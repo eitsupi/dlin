@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::convert::parse_macro_file;
 use super::ir::{MacroDef, SourceId, Stmt};
-use super::value::{AValue, Closure, MacroRef};
+use super::value::{AValue, Builtin, Closure, MacroRef};
 use crate::graph::dependency::PackageMacroFailure;
 use crate::parser::project::MacroResolution;
 
@@ -101,6 +101,13 @@ impl MacroLibrary {
         name: &str,
     ) -> Result<AValue, NamespaceFailure> {
         use NamespaceFailure::{MissingPackage, Unavailable, Unknown};
+        if namespace == "dbt" {
+            // `dbt.<name>` always names the bundled wrapper.
+            return self
+                .bundled(name)
+                .map(|name| AValue::Builtin(Builtin::DbtMacro(name)))
+                .ok_or(Unknown);
+        }
         let library = match self.packages.get(namespace).filter(|_| namespace != "dbt") {
             Some(PackageLibrary::Installed(library)) if library.inventory_incomplete => {
                 return Err(Unavailable(PackageMacroFailure::IncompleteInventory));
@@ -134,6 +141,31 @@ impl MacroLibrary {
             })
     }
 
+    /// The name of a `dbt` macro in the catalog, unless the root project is
+    /// itself named `dbt`, which makes it ambiguous which package a name
+    /// belongs to.
+    pub(super) fn bundled(&self, name: &str) -> Option<&'static str> {
+        let root_is_dbt = self
+            .resolution
+            .as_ref()
+            .is_some_and(|r| r.root_namespace == "dbt");
+        (!root_is_dbt)
+            .then(|| super::builtin_macros::lookup(name))
+            .flatten()
+            .map(|entry| entry.name)
+    }
+
+    /// The bundled wrapper an unqualified call of `name` reaches after the
+    /// root project's macros, when the root project is known to define no
+    /// macro of that name.
+    pub(super) fn bundled_global(&self, name: &str) -> Option<AValue> {
+        if self.inventory_incomplete || self.duplicates.contains(name) {
+            return None;
+        }
+        self.bundled(name)
+            .map(|name| AValue::Builtin(Builtin::DbtMacro(name)))
+    }
+
     pub(crate) fn mark_incomplete(&mut self, incomplete: bool) {
         self.inventory_incomplete = incomplete || !self.unparsed.is_empty();
     }
@@ -158,6 +190,9 @@ impl MacroLibrary {
             &defaults[..0]
         } else if self.is_root(namespace) {
             &defaults[..1]
+        } else if namespace == "dbt" {
+            // The root project, then the bundled packages.
+            &defaults[..]
         } else if namespace != "dbt"
             && matches!(
                 self.packages.get(namespace),
@@ -175,6 +210,13 @@ impl MacroLibrary {
             .map(String::as_str)
             .chain(fallback.iter().copied());
         for package in search_order {
+            if package == "dbt" {
+                // Every bundled implementation of a catalog entry is
+                // audited, so whichever an adapter selects is known.
+                return self
+                    .bundled(name)
+                    .map(|name| AValue::Builtin(Builtin::DbtMacroImplementation(name)));
+            }
             let library = if self.is_root(package) {
                 self
             } else if package != "dbt"
