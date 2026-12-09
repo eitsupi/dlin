@@ -173,7 +173,8 @@ Examples:
   # From git diff (pipe changed files)
   git diff --name-only main | dlin impact -o json
 
-  # Accept the gaps from dbt.* and dbt_date dispatch calls in CI
+  # Report whether the gaps are only dbt.* calls and dbt_date dispatches
+  # (policy.acceptable; see the README for a complete CI check)
   dlin impact orders -o json \
     --accept-gap unsupported_macro_namespace:dbt \
     --accept-gap unsupported_dispatch:dbt_date
