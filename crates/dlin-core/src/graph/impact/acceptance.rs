@@ -1,5 +1,5 @@
 //! Gaps a caller accepts by reason code and namespace, as given on the
-//! command line or to the MCP server, and the verdict of a report under them.
+//! command line, and the verdict of a report under them.
 
 use std::fmt;
 
@@ -22,9 +22,16 @@ pub const NAMESPACED_REASON_CODES: &[DependencyReasonCode] = &[
 ///
 /// The namespace is the name written in the call, such as `dbt` in
 /// `dbt.type_string()`, not the package that owns the macro the call selects.
+///
+/// A rule is built by [`PolicyRule::reason`] or [`PolicyRule::parse`], which
+/// check it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct PolicyRule(Rule);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PolicyRule {
+enum Rule {
     Reason {
         code: DependencyReasonCode,
         namespace: String,
@@ -33,8 +40,8 @@ pub enum PolicyRule {
 
 impl PolicyRule {
     fn sort_key(&self) -> (&'static str, &str) {
-        match self {
-            Self::Reason { code, namespace } => (code.as_str(), namespace),
+        match &self.0 {
+            Rule::Reason { code, namespace } => (code.as_str(), namespace),
         }
     }
 }
@@ -117,10 +124,10 @@ impl PolicyRule {
         {
             return Err(AcceptGapError::InvalidNamespace(namespace.to_string()));
         }
-        Ok(Self::Reason {
+        Ok(Self(Rule::Reason {
             code: parsed,
             namespace: namespace.to_string(),
-        })
+        }))
     }
 
     /// Parse `CODE:NAMESPACE`, as given to `--accept-gap`.
@@ -156,8 +163,8 @@ impl GapAcceptance {
     pub fn policy(&self) -> DependencyPolicy {
         self.rules
             .iter()
-            .fold(DependencyPolicy::deny_all(), |policy, rule| match rule {
-                PolicyRule::Reason { code, namespace } => {
+            .fold(DependencyPolicy::deny_all(), |policy, rule| match &rule.0 {
+                Rule::Reason { code, namespace } => {
                     policy.allow_reason(*code, NamespaceMatch::Exact(namespace.clone()))
                 }
             })

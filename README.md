@@ -487,7 +487,7 @@ dlin impact orders -o json -q \
 ' impact.json
 ```
 
-MCP `get_impact` takes the same rules as `accept_gaps: [{"code": ..., "namespace": ...}]` and returns the same `policy`; check its `page.total` instead of the length of one page of `impacted_nodes`. Since MCP reads a manifest, its results are never acceptable.
+`--accept-gap` is for SQL mode. MCP `get_impact` reads a manifest, whose dependencies are not assessed, so it takes no rules and reports no `policy`.
 
 Accepting gaps is a decision to take the risk; it does not prove that the change has no impact. The `namespace` is the name written in the call, not the package that owns the macro, so a namespace alone does not make a call safe. Before accepting a rule, check that the macro and the macros it calls read no `ref()` or `source()`, and that no argument, branch or dispatch inside them selects a dependency.
 

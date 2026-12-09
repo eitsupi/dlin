@@ -587,82 +587,6 @@ fn impact_cursors_bind_to_the_effective_node_types() {
     );
 }
 
-/// Accepted gaps are part of the query: reordered or repeated rules keep a
-/// cursor, other rules do not.
-#[test]
-fn impact_cursors_bind_to_the_normalized_accepted_gaps() {
-    let state = state();
-    let dbt = json!({"code": "unsupported_macro_namespace", "namespace": "dbt"});
-    let date = json!({"code": "unsupported_dispatch", "namespace": "dbt_date"});
-    let mut args = json!({"model": "orders", "limit": 1, "accept_gaps": [dbt, date]});
-    let first = get_impact(&args, &state).unwrap();
-    args["cursor"] = first["page"]["next_cursor"].clone();
-    assert!(args["cursor"].is_string());
-    args["accept_gaps"] = json!([date, dbt, dbt]);
-    assert!(get_impact(&args, &state).is_ok());
-    for rules in [
-        json!([dbt]),
-        json!([]),
-        json!([dbt, date, {"code": "unsupported_dispatch", "namespace": "x"}]),
-    ] {
-        args["accept_gaps"] = rules;
-        assert!(
-            get_impact(&args, &state)
-                .unwrap_err()
-                .to_string()
-                .contains("cursor")
-        );
-    }
-
-    // Absent and empty both accept no gap, so they share cursors.
-    let mut args = json!({"model": "orders", "limit": 1});
-    args["cursor"] = get_impact(&args, &state).unwrap()["page"]["next_cursor"].clone();
-    args["accept_gaps"] = json!([]);
-    assert!(get_impact(&args, &state).is_ok());
-}
-
-#[test]
-fn impact_rejects_malformed_accepted_gaps() {
-    let state = state();
-    for (rules, message) in [
-        (json!(null), "must be an array"),
-        (
-            json!({"code": "unsupported_dispatch", "namespace": "p"}),
-            "must be an array",
-        ),
-        (json!(["unsupported_dispatch:p"]), "only objects"),
-        (
-            json!([{"code": "unsupported_dispatch"}]),
-            "string 'namespace'",
-        ),
-        (
-            json!([{"code": "unsupported_dispatch", "namespace": null}]),
-            "string 'namespace'",
-        ),
-        (
-            json!([{"code": "unsupported_dispatch", "namespace": "p", "x": 1}]),
-            "unknown key: 'x'",
-        ),
-        (
-            json!([{"code": "unsupported_dispatch", "namespace": ""}]),
-            "invalid namespace",
-        ),
-        (
-            json!([{"code": "unresolved_call", "namespace": "p"}]),
-            "has no namespace",
-        ),
-        (
-            json!([{"code": "nope", "namespace": "p"}]),
-            "unknown reason code",
-        ),
-    ] {
-        let err = get_impact(&json!({"model": "orders", "accept_gaps": rules}), &state)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains(message), "{rules}: {err}");
-    }
-}
-
 #[test]
 fn impact_reports_out_of_scope_counts_and_paths() {
     let state = state();
@@ -710,39 +634,7 @@ fn impact_reports_unassessed_manifest_exploration() {
             }]),
             "{detail}"
         );
-        assert_eq!(
-            value["policy"],
-            json!({"rules": [], "acceptable": false, "unaccepted_gaps": 1}),
-            "{detail}"
-        );
     }
-}
-
-/// No rule accepts a scope that was not assessed, so a manifest-based
-/// impact is never acceptable; each detail level reports the same policy.
-#[test]
-fn impact_policy_cannot_accept_unassessed_manifest_dependencies() {
-    let state = state();
-    let rules: Vec<_> = dlin_core::graph::impact::NAMESPACED_REASON_CODES
-        .iter()
-        .map(|code| json!({"code": code.as_str(), "namespace": "dbt"}))
-        .collect();
-    let policies: Vec<_> = ["summary", "full"]
-        .into_iter()
-        .map(|detail| {
-            get_impact(
-                &json!({"model": "orders", "detail": detail, "limit": 1, "accept_gaps": rules}),
-                &state,
-            )
-            .unwrap()["policy"]
-                .clone()
-        })
-        .collect();
-    assert_eq!(policies[0], policies[1]);
-    assert_eq!(policies[0]["acceptable"], false);
-    assert_eq!(policies[0]["unaccepted_gaps"], 1);
-    assert_eq!(policies[0]["rules"].as_array().unwrap().len(), 4);
-    assert_eq!(policies[0]["rules"][0]["code"], "package_macro_unavailable");
 }
 
 #[test]
@@ -1422,8 +1314,8 @@ fn lineage_reports_skipped_sql_project_inputs_when_upstream_can_expand() {
     assert!(result.get("exploration").is_none());
 }
 
-/// A misspelled optional argument is an error, not a default: `accept_gap`
-/// would otherwise accept no gap without saying so.
+/// A misspelled optional argument is an error, not a default: `node_type`
+/// would otherwise select every node type without saying so.
 #[test]
 fn tools_reject_arguments_their_schema_does_not_declare() {
     let state = state();
@@ -1434,18 +1326,41 @@ fn tools_reject_arguments_their_schema_does_not_declare() {
         )
         .unwrap()
     };
+    let result = call(json!({"model": "orders", "node_type": ["seed"]}));
+    assert_eq!(result["isError"], true);
+    assert_eq!(body(&result)["error"], "unknown argument: 'node_type'");
+    // Accepting gaps is for the CLI's SQL mode; a manifest is never complete.
     let result = call(json!({
         "model": "orders",
-        "accept_gap": [{"code": "unsupported_dispatch", "namespace": "dbt_date"}]
+        "accept_gaps": [{"code": "unsupported_dispatch", "namespace": "dbt_date"}]
     }));
-    assert_eq!(result["isError"], true);
-    assert_eq!(body(&result)["error"], "unknown argument: 'accept_gap'");
+    assert_eq!(body(&result)["error"], "unknown argument: 'accept_gaps'");
     let result = call(json!({"model": "orders", "limit": 1, "detail": "full"}));
     assert_eq!(result["isError"], false);
-    let result = call_tool(
-        &json!({"name": "get_project_summary", "arguments": {}}),
-        &state,
-    )
-    .unwrap();
-    assert_eq!(result["isError"], false);
+}
+
+/// The arguments may be left out, but when given they are an object.
+#[test]
+fn tools_take_arguments_as_an_object() {
+    let state = state();
+    for params in [
+        json!({"name": "list_nodes"}),
+        json!({"name": "list_nodes", "arguments": {}}),
+    ] {
+        assert_eq!(call_tool(&params, &state).unwrap()["isError"], false);
+    }
+    for arguments in [
+        json!(["invalid"]),
+        json!("x"),
+        json!(1),
+        json!(true),
+        Value::Null,
+    ] {
+        let err = call_tool(
+            &json!({"name": "list_nodes", "arguments": arguments}),
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err, (-32602, "arguments must be an object".to_string()));
+    }
 }

@@ -13,10 +13,6 @@ use dlin_core::graph::types::NodeType;
 use dlin_core::render;
 
 pub(super) fn tools() -> Vec<Value> {
-    let namespaced_codes: Vec<_> = graph::impact::NAMESPACED_REASON_CODES
-        .iter()
-        .map(|code| code.as_str())
-        .collect();
     let mut tools = vec![
         json!({
             "name": "get_project_summary",
@@ -82,19 +78,6 @@ pub(super) fn tools() -> Vec<Value> {
                         "minItems": 1,
                         "items": { "type": "string", "enum": KNOWN_NODE_TYPE_LABELS },
                         "description": "Select downstream node types. Defaults to all except test. Paths can pass through other types."
-                    },
-                    "accept_gaps": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "code": { "type": "string", "enum": namespaced_codes },
-                                "namespace": { "type": "string", "pattern": "^[^\\s:*]+$", "description": "The namespace written in the call, such as dbt in dbt.type_string(); not the package that owns the selected macro. Case-sensitive, nonempty, without whitespace, ':' or '*'." }
-                            },
-                            "required": ["code", "namespace"],
-                            "additionalProperties": false
-                        },
-                        "description": "Accept the unresolved dependencies with this reason code naming exactly this namespace. `policy` states whether every gap is accepted; `exploration` and `proves_no_impact` stay as observed. Accepting is not a proof of no impact. Skipped inputs, missing packages of the project and scopes not assessed are never accepted, so manifest-based results are not acceptable."
                     }
                 },
                 "required": ["model"],
@@ -164,7 +147,12 @@ pub(super) fn call_tool(
             "tools/call params.name must be a string".to_string(),
         )
     })?;
-    let args = params.get("arguments").unwrap_or(&Value::Null);
+    // The arguments are an object, which may be left out.
+    let args = match params.get("arguments") {
+        None => &Value::Null,
+        Some(args @ Value::Object(_)) => args,
+        Some(_) => return Err((-32602, "arguments must be an object".to_string())),
+    };
 
     let result = match reject_unknown_arguments(name, args) {
         Err(err) => Err(err),
@@ -520,37 +508,6 @@ pub(super) fn get_lineage(args: &Value, state: &McpState) -> Result<Value> {
     Ok(result)
 }
 
-/// Parse `accept_gaps`: absent or empty accepts no gap.
-fn parse_accept_gaps(args: &Value) -> Result<graph::impact::GapAcceptance> {
-    let items = match args.get("accept_gaps") {
-        None => return Ok(Default::default()),
-        Some(Value::Array(items)) => items,
-        Some(_) => anyhow::bail!("argument 'accept_gaps' must be an array"),
-    };
-    let rules = items
-        .iter()
-        .map(|item| {
-            let item = item
-                .as_object()
-                .context("argument 'accept_gaps' must contain only objects")?;
-            if let Some(key) = item
-                .keys()
-                .find(|key| !matches!(key.as_str(), "code" | "namespace"))
-            {
-                anyhow::bail!("argument 'accept_gaps' has an unknown key: '{key}'");
-            }
-            let field = |key: &str| {
-                item.get(key).and_then(Value::as_str).with_context(|| {
-                    format!("argument 'accept_gaps' needs a string '{key}' in every item")
-                })
-            };
-            graph::impact::PolicyRule::reason(field("code")?, field("namespace")?)
-                .map_err(|err| anyhow::anyhow!("argument 'accept_gaps': {err}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(graph::impact::GapAcceptance::new(rules))
-}
-
 pub(super) fn get_impact(args: &Value, state: &McpState) -> Result<Value> {
     let model = required_string(args, "model")?;
     let idx = graph::filter::resolve_node_by_name(state.dag(), model)?;
@@ -565,7 +522,6 @@ pub(super) fn get_impact(args: &Value, state: &McpState) -> Result<Value> {
         })
         .transpose()?
         .unwrap_or_default();
-    let acceptance = parse_accept_gaps(args)?;
     let report = graph::impact::compute_impact(&state.build, idx, &scope)
         .with_context(|| format!("model not found: {model}"))?;
     let detail = column_result::Detail::parse(args)?;
@@ -583,13 +539,7 @@ pub(super) fn get_impact(args: &Value, state: &McpState) -> Result<Value> {
         20,
         ordered.len(),
         state.manifest_hash,
-        (
-            "get_impact",
-            normalized,
-            detail,
-            report.node_types(),
-            &acceptance,
-        ),
+        ("get_impact", normalized, detail, report.node_types()),
     )?;
     let nodes = &ordered[page.range()];
     let mut value = json!({
@@ -598,7 +548,6 @@ pub(super) fn get_impact(args: &Value, state: &McpState) -> Result<Value> {
         "affected_models":report.affected_models, "affected_tests":report.affected_tests,
         "affected_exposures":report.affected_exposures,
         "source_node":report.source_node(), "exploration":report.exploration(), "proves_no_impact":report.proves_no_impact(),
-        "policy":acceptance.evaluate(&report),
         "page":page.metadata(),
     });
     if detail.full() {
