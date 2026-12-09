@@ -86,6 +86,7 @@ fn main() {
         Command::Impact {
             model,
             node_types,
+            accept_gaps,
             project_dir,
             output,
             source,
@@ -107,6 +108,7 @@ fn main() {
                 commands::run_impact_command(
                     raw_inputs,
                     node_types,
+                    dlin_core::graph::impact::GapAcceptance::new(accept_gaps),
                     &project_dir,
                     &output,
                     &source,

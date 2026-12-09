@@ -118,6 +118,25 @@ pub(super) fn tools() -> Vec<Value> {
     tools
 }
 
+/// Reject an argument the tool's input schema does not declare, so that a
+/// misspelled optional argument is not silently ignored.
+fn reject_unknown_arguments(name: &str, args: &Value) -> Result<()> {
+    let Some(args) = args.as_object() else {
+        return Ok(());
+    };
+    let Some(tool) = tools().into_iter().find(|tool| tool["name"] == name) else {
+        return Ok(());
+    };
+    let properties = &tool["inputSchema"]["properties"];
+    if let Some(key) = args
+        .keys()
+        .find(|key| properties.get(key.as_str()).is_none())
+    {
+        anyhow::bail!("unknown argument: '{key}'");
+    }
+    Ok(())
+}
+
 pub(super) fn call_tool(
     params: &Value,
     state: &McpState,
@@ -128,16 +147,24 @@ pub(super) fn call_tool(
             "tools/call params.name must be a string".to_string(),
         )
     })?;
-    let args = params.get("arguments").unwrap_or(&Value::Null);
+    // The arguments are an object, which may be left out.
+    let args = match params.get("arguments") {
+        None => &Value::Null,
+        Some(args @ Value::Object(_)) => args,
+        Some(_) => return Err((-32602, "arguments must be an object".to_string())),
+    };
 
-    let result = match name {
-        "get_project_summary" => get_project_summary(state),
-        "list_nodes" => list_nodes(args, state),
-        "find_nodes" => find_nodes(args, state),
-        "get_lineage" => get_lineage(args, state),
-        "get_impact" => get_impact(args, state),
-        "get_column_lineage" => get_column_lineage(args, state),
-        _ => return Err((-32602, format!("unknown tool: {name}"))),
+    let result = match reject_unknown_arguments(name, args) {
+        Err(err) => Err(err),
+        Ok(()) => match name {
+            "get_project_summary" => get_project_summary(state),
+            "list_nodes" => list_nodes(args, state),
+            "find_nodes" => find_nodes(args, state),
+            "get_lineage" => get_lineage(args, state),
+            "get_impact" => get_impact(args, state),
+            "get_column_lineage" => get_column_lineage(args, state),
+            _ => return Err((-32602, format!("unknown tool: {name}"))),
+        },
     };
 
     Ok(match result {

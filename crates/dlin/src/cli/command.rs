@@ -4,6 +4,10 @@ use super::*;
 use clap::Subcommand;
 use dlin_core::graph::types::NodeType;
 
+fn parse_accept_gap(value: &str) -> Result<dlin_core::graph::impact::PolicyRule, String> {
+    dlin_core::graph::impact::PolicyRule::parse(value).map_err(|err| err.to_string())
+}
+
 fn parse_impact_node_type(value: &str) -> Result<NodeType, String> {
     NodeType::from_resource_label(value).ok_or_else(|| {
         let labels = dlin_core::graph::filter::KNOWN_NODE_TYPE_LABELS.join(", ");
@@ -50,8 +54,24 @@ Completeness:
   An input that is an unresolved reference has an empty exploration.
   source_node and each impacted node carry their own dependency_analysis.
   A proof of no impact applies only to the node_types in the report. It
-  requires an empty impacted_nodes list and a complete exploration.
+  requires an empty impacted_nodes list and a complete exploration;
+  proves_no_impact in JSON states it.
   The exit code does not depend on completeness.
+
+Accepting gaps:
+  --accept-gap CODE:NAMESPACE accepts the unresolved dependencies with that
+  reason code naming exactly that namespace (case-sensitive). Repeat it for
+  several rules. policy in JSON states whether every gap of the exploration
+  is accepted (acceptable) and how many are not (unaccepted_gaps). A gap
+  with several reasons is accepted only when every reason is. Accepting a
+  gap is a decision to proceed despite the risk, not a proof: the
+  exploration and proves_no_impact stay as observed.
+  The namespace is the name written in the call, such as dbt in
+  dbt.type_string() or the namespace argument of adapter.dispatch(); it does
+  not identify the package that owns the macro the call selects.
+  Rules do not accept a skipped input, a missing package of the project, or
+  a scope not assessed (manifest_dependencies in manifest mode). A report
+  whose input is an unresolved reference is never acceptable.
 
 Stdin/pipe support:
   Accepts model names or file paths on stdin (one per line). \
@@ -76,6 +96,12 @@ Examples:
 
   # From git diff (pipe changed files)
   git diff --name-only main | dlin impact -o json
+
+  # Report whether the gaps are only dbt.* calls and dbt_date dispatches
+  # (policy.acceptable; see the README for a complete CI check)
+  dlin impact orders -o json \\
+    --accept-gap unsupported_macro_namespace:dbt \\
+    --accept-gap unsupported_dispatch:dbt_date
 
   # Use manifest instead of SQL parsing
   dlin impact orders --source manifest --manifest-path target/manifest.json"
@@ -117,6 +143,23 @@ Examples:
 Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query."
         )]
         node_types: Option<Vec<NodeType>>,
+
+        /// Accept the gaps with reason CODE naming NAMESPACE (repeatable)
+        #[arg(
+            long = "accept-gap",
+            value_name = "CODE:NAMESPACE",
+            value_parser = parse_accept_gap,
+            long_help = "\
+Accept the unresolved dependencies with reason CODE that name exactly
+NAMESPACE (repeatable). It sets policy in the report; it does not change
+exploration or proves_no_impact.
+CODE is one of: package_macro_unavailable, package_not_installed,
+unsupported_dispatch, unsupported_macro_namespace.
+NAMESPACE is the name written in the call, not the package that owns the
+selected macro. A missing package of the project is not accepted, even
+when its name matches a package_not_installed rule."
+        )]
+        accept_gaps: Vec<dlin_core::graph::impact::PolicyRule>,
 
         /// Data source: sql (default) or manifest
         #[arg(

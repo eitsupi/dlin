@@ -347,7 +347,10 @@ mod exploration {
         ProjectGap, ProjectScope, RuntimeValueSource,
     };
     use crate::graph::exploration::{ExplorationGap, ExplorationStatus};
-    use crate::graph::impact::{DependencyPolicy, NamespaceMatch};
+    use crate::graph::impact::{
+        AcceptGapError, DependencyPolicy, GapAcceptance, NAMESPACED_REASON_CODES, NamespaceMatch,
+        PolicyRule,
+    };
     use serde_json::json;
 
     fn at(unique_id: &str) -> NodeCallSite {
@@ -762,6 +765,176 @@ mod exploration {
                 .allow_not_assessed(ProjectScope::SemanticDependencies)
                 .accepts_gap(&semantic)
         );
+    }
+
+    fn rule(value: &str) -> PolicyRule {
+        PolicyRule::parse(value).unwrap()
+    }
+
+    #[test]
+    fn accept_gap_rules_need_a_namespaced_code_and_a_plain_namespace() {
+        assert_eq!(
+            serde_json::to_value(rule("unsupported_macro_namespace:dbt")).unwrap(),
+            json!({"kind": "reason", "code": "unsupported_macro_namespace", "namespace": "dbt"})
+        );
+        for code in NAMESPACED_REASON_CODES {
+            assert!(PolicyRule::reason(code.as_str(), "p").is_ok());
+        }
+        // The namespace may name no package of the project.
+        assert!(PolicyRule::parse("package_not_installed:Elsewhere").is_ok());
+        for (input, expected) in [
+            (
+                "unsupported_macro_namespace",
+                AcceptGapError::Syntax("unsupported_macro_namespace".into()),
+            ),
+            (
+                "unsupported_macro_namespce:dbt",
+                AcceptGapError::UnknownCode("unsupported_macro_namespce".into()),
+            ),
+            (
+                "UNSUPPORTED_DISPATCH:dbt",
+                AcceptGapError::UnknownCode("UNSUPPORTED_DISPATCH".into()),
+            ),
+            (":dbt", AcceptGapError::UnknownCode(String::new())),
+            (
+                "unresolved_call:dbt",
+                AcceptGapError::CodeWithoutNamespace(DependencyReasonCode::UnresolvedCall),
+            ),
+            (
+                "input_skipped:dbt",
+                AcceptGapError::UnknownCode("input_skipped".into()),
+            ),
+            (
+                "not_assessed:dbt",
+                AcceptGapError::CodeWithoutNamespace(DependencyReasonCode::NotAssessed),
+            ),
+            (
+                "unsupported_dispatch:",
+                AcceptGapError::InvalidNamespace(String::new()),
+            ),
+            (
+                "unsupported_dispatch:*",
+                AcceptGapError::InvalidNamespace("*".into()),
+            ),
+            (
+                "unsupported_dispatch: dbt",
+                AcceptGapError::InvalidNamespace(" dbt".into()),
+            ),
+            (
+                "unsupported_dispatch:dbt:extra",
+                AcceptGapError::InvalidNamespace("dbt:extra".into()),
+            ),
+        ] {
+            assert_eq!(PolicyRule::parse(input), Err(expected), "{input}");
+        }
+        assert!(
+            PolicyRule::parse("unresolved_call:dbt")
+                .unwrap_err()
+                .to_string()
+                .contains("package_macro_unavailable, package_not_installed, unsupported_dispatch, unsupported_macro_namespace")
+        );
+    }
+
+    #[test]
+    fn gap_acceptance_sorts_and_deduplicates_its_rules() {
+        let given = GapAcceptance::new([
+            rule("unsupported_macro_namespace:dbt"),
+            rule("unsupported_dispatch:dbt_date"),
+            rule("unsupported_macro_namespace:dbt"),
+            rule("unsupported_dispatch:a"),
+        ]);
+        assert_eq!(
+            given.rules(),
+            [
+                rule("unsupported_dispatch:a"),
+                rule("unsupported_dispatch:dbt_date"),
+                rule("unsupported_macro_namespace:dbt"),
+            ]
+        );
+        assert_eq!(
+            given,
+            GapAcceptance::new([
+                rule("unsupported_dispatch:dbt_date"),
+                rule("unsupported_dispatch:a"),
+                rule("unsupported_macro_namespace:dbt"),
+            ])
+        );
+    }
+
+    #[test]
+    fn verdict_counts_unaccepted_gaps_not_reasons() {
+        let mut g = graph_with_partial_nodes();
+        g.add_node(model(
+            "model.d",
+            vec![
+                namespaced("model.d", "dbt"),
+                namespaced("model.d", "dbt_utils"),
+                dispatch("model.d", Some("dbt_date")),
+            ],
+        ));
+        let report = report(&g, "model.src", &[]);
+        let verdict = |rules: &[&str]| {
+            let acceptance = GapAcceptance::new(rules.iter().map(|value| rule(value)));
+            let verdict = acceptance.evaluate(&report);
+            (verdict.acceptable, verdict.unaccepted_gaps)
+        };
+        // Gaps: b (dbt_utils) and d (three reasons).
+        assert_eq!(verdict(&[]), (false, 2));
+        assert_eq!(verdict(&["unsupported_macro_namespace:dbt"]), (false, 2));
+        assert_eq!(
+            verdict(&["unsupported_macro_namespace:dbt_utils"]),
+            (false, 1)
+        );
+        assert_eq!(
+            verdict(&[
+                "unsupported_macro_namespace:dbt",
+                "unsupported_macro_namespace:dbt_utils",
+                "unsupported_dispatch:dbt_date",
+            ]),
+            (true, 0)
+        );
+        // Namespaces are case-sensitive.
+        assert_eq!(
+            verdict(&[
+                "unsupported_macro_namespace:dbt",
+                "unsupported_macro_namespace:dbt_utils",
+                "unsupported_dispatch:DBT_DATE",
+            ]),
+            (false, 1)
+        );
+        assert!(!report.proves_no_impact());
+    }
+
+    #[test]
+    fn verdict_never_accepts_project_gaps_or_an_unexplored_source() {
+        let mut g = LineageGraph::new();
+        g.add_node(model("model.src", vec![]));
+        let all = GapAcceptance::new(
+            NAMESPACED_REASON_CODES
+                .iter()
+                .map(|code| PolicyRule::reason(code.as_str(), "broken").unwrap()),
+        );
+        let with_skipped = report(&g, "model.src", &[skipped()]);
+        assert_eq!(all.evaluate(&with_skipped).unaccepted_gaps, 1);
+        assert!(!all.evaluate(&with_skipped).acceptable);
+        let with_missing_package = report(
+            &g,
+            "model.src",
+            &[ProjectGap::PackageNotInstalled {
+                package: "broken".to_string(),
+            }],
+        );
+        assert!(!all.evaluate(&with_missing_package).acceptable);
+
+        let phantom = g.add_node(node_with(
+            "model.missing",
+            NodeType::Phantom,
+            DependencyAnalysis::not_assessed(NotAssessedScope::PhantomDependencies),
+        ));
+        let unexplored = impact_of(&g, phantom, &[]).unwrap();
+        let verdict = all.evaluate(&unexplored);
+        assert!(!verdict.acceptable);
+        assert_eq!(verdict.unaccepted_gaps, 0);
     }
 }
 

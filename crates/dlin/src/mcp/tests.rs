@@ -1313,3 +1313,54 @@ fn lineage_reports_skipped_sql_project_inputs_when_upstream_can_expand() {
     let result = get_lineage(&json!({"models":["root"],"upstream_depth":0}), &state).unwrap();
     assert!(result.get("exploration").is_none());
 }
+
+/// A misspelled optional argument is an error, not a default: `node_type`
+/// would otherwise select every node type without saying so.
+#[test]
+fn tools_reject_arguments_their_schema_does_not_declare() {
+    let state = state();
+    let call = |arguments: Value| {
+        call_tool(
+            &json!({"name": "get_impact", "arguments": arguments}),
+            &state,
+        )
+        .unwrap()
+    };
+    let result = call(json!({"model": "orders", "node_type": ["seed"]}));
+    assert_eq!(result["isError"], true);
+    assert_eq!(body(&result)["error"], "unknown argument: 'node_type'");
+    // Accepting gaps is for the CLI's SQL mode; a manifest is never complete.
+    let result = call(json!({
+        "model": "orders",
+        "accept_gaps": [{"code": "unsupported_dispatch", "namespace": "dbt_date"}]
+    }));
+    assert_eq!(body(&result)["error"], "unknown argument: 'accept_gaps'");
+    let result = call(json!({"model": "orders", "limit": 1, "detail": "full"}));
+    assert_eq!(result["isError"], false);
+}
+
+/// The arguments may be left out, but when given they are an object.
+#[test]
+fn tools_take_arguments_as_an_object() {
+    let state = state();
+    for params in [
+        json!({"name": "list_nodes"}),
+        json!({"name": "list_nodes", "arguments": {}}),
+    ] {
+        assert_eq!(call_tool(&params, &state).unwrap()["isError"], false);
+    }
+    for arguments in [
+        json!(["invalid"]),
+        json!("x"),
+        json!(1),
+        json!(true),
+        Value::Null,
+    ] {
+        let err = call_tool(
+            &json!({"name": "list_nodes", "arguments": arguments}),
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err, (-32602, "arguments must be an object".to_string()));
+    }
+}

@@ -673,3 +673,176 @@ fn focused_upstream_queries_report_skipped_project_inputs() {
         "upstream exploration skipped input models/bad.yml at the parse step (parse error)"
     ));
 }
+
+/// `leaf` and `typed` reach nothing; `typed` and `dispatched` each hide a
+/// dependency behind a call with a namespace.
+fn namespaced_gaps_project(extra: &[(&str, &str)]) -> tempfile::TempDir {
+    let mut files = vec![
+        ("models/leaf.sql", "select 1 as id\n"),
+        (
+            "models/typed.sql",
+            "select cast(1 as {{ dbt.type_string() }}) as id\n",
+        ),
+        (
+            "models/dispatched.sql",
+            "select * from {{ adapter.dispatch('pick', 'other_ns')() }}\n",
+        ),
+    ];
+    files.extend_from_slice(extra);
+    small_project(&files)
+}
+
+fn impact_json(project: &Path, models: &[&str], rules: &[&str]) -> Vec<serde_json::Value> {
+    let mut args = vec!["impact", "-o", "json", "-q"];
+    args.extend_from_slice(models);
+    for rule in rules {
+        args.extend(["--accept-gap", rule]);
+    }
+    serde_json::from_slice(&run(project, &args).stdout).unwrap()
+}
+
+/// Rules set `policy` per report and leave the observed exploration and
+/// `proves_no_impact` as they are.
+#[test]
+fn accept_gap_judges_each_report_without_changing_the_exploration() {
+    let tmp = namespaced_gaps_project(&[]);
+    let observed = &impact_json(tmp.path(), &["leaf"], &[])[0];
+    assert_eq!(
+        observed["policy"],
+        serde_json::json!({"rules": [], "acceptable": false, "unaccepted_gaps": 2})
+    );
+    assert_eq!(observed["proves_no_impact"], false);
+
+    let policy = |rules: &[&str]| {
+        let report = impact_json(tmp.path(), &["leaf"], rules).remove(0);
+        assert_eq!(report["exploration"], observed["exploration"]);
+        assert_eq!(report["proves_no_impact"], false);
+        (
+            report["policy"]["acceptable"].as_bool().unwrap(),
+            report["policy"]["unaccepted_gaps"].as_u64().unwrap(),
+        )
+    };
+    assert_eq!(
+        policy(&["unsupported_macro_namespace:dbt_utils"]),
+        (false, 2)
+    );
+    assert_eq!(policy(&["unsupported_macro_namespace:dbt"]), (false, 1));
+    assert_eq!(
+        policy(&[
+            "unsupported_macro_namespace:dbt",
+            "unsupported_dispatch:other_ns"
+        ]),
+        (true, 0)
+    );
+
+    let report = impact_json(
+        tmp.path(),
+        &["leaf"],
+        &[
+            "unsupported_macro_namespace:dbt",
+            "unsupported_dispatch:other_ns",
+            "unsupported_macro_namespace:dbt",
+        ],
+    )
+    .remove(0);
+    assert_eq!(
+        report["policy"]["rules"],
+        serde_json::json!([
+            {"kind": "reason", "code": "unsupported_dispatch", "namespace": "other_ns"},
+            {"kind": "reason", "code": "unsupported_macro_namespace", "namespace": "dbt"},
+        ])
+    );
+}
+
+/// The same rules can accept the gaps of one input and not another.
+#[test]
+fn accept_gap_applies_to_each_input_on_its_own() {
+    let tmp = namespaced_gaps_project(&[]);
+    let reports = impact_json(
+        tmp.path(),
+        &["leaf", "typed"],
+        &["unsupported_dispatch:other_ns"],
+    );
+    let verdicts: Vec<_> = reports
+        .iter()
+        .map(|report| {
+            (
+                report["source_node"]["unique_id"].as_str().unwrap(),
+                report["policy"]["acceptable"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(verdicts, [("model.leaf", false), ("model.typed", true)]);
+}
+
+/// A rule never accepts a project gap.
+#[test]
+fn accept_gap_leaves_a_skipped_input_unaccepted() {
+    let tmp = namespaced_gaps_project(&[("models/broken.yml", "version: 2\nmodels: [\n")]);
+    let report = impact_json(
+        tmp.path(),
+        &["leaf"],
+        &[
+            "unsupported_macro_namespace:dbt",
+            "unsupported_dispatch:other_ns",
+        ],
+    )
+    .remove(0);
+    assert_eq!(report["policy"]["acceptable"], false);
+    assert_eq!(report["policy"]["unaccepted_gaps"], 1);
+}
+
+#[test]
+fn accept_gap_text_shows_the_policy_only_with_rules() {
+    let tmp = namespaced_gaps_project(&[]);
+    let stdout = |args: &[&str]| String::from_utf8(run(tmp.path(), args).stdout).unwrap();
+    assert!(!stdout(&["impact", "leaf", "-q"]).contains("Policy:"));
+    let text = stdout(&[
+        "impact",
+        "leaf",
+        "-q",
+        "--accept-gap",
+        "unsupported_macro_namespace:dbt",
+    ]);
+    assert!(
+        text.contains("Policy: not acceptable (1 of 2 gap(s) not accepted)"),
+        "{text}"
+    );
+    let text = stdout(&[
+        "impact",
+        "leaf",
+        "-q",
+        "--accept-gap",
+        "unsupported_macro_namespace:dbt",
+        "--accept-gap",
+        "unsupported_dispatch:other_ns",
+    ]);
+    assert!(
+        text.contains("Policy: acceptable (accepted 2 of 2 gap(s); not a proof of no impact)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn accept_gap_rejects_rules_that_cannot_match() {
+    let tmp = namespaced_gaps_project(&[]);
+    for (rule, message) in [
+        (
+            "unresolved_call:dbt",
+            "reason code 'unresolved_call' has no namespace",
+        ),
+        ("unsupported_macro_namespce:dbt", "unknown reason code"),
+        ("unsupported_dispatch", "expected CODE:NAMESPACE"),
+        ("unsupported_dispatch:*", "invalid namespace '*'"),
+    ] {
+        let output = Command::new(binary_path())
+            .args(["impact", "leaf", "-q", "--accept-gap", rule, "-p"])
+            .arg(tmp.path())
+            .env_remove("DLIN_ERROR_FORMAT")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{rule}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{rule}: {stderr}");
+    }
+}
