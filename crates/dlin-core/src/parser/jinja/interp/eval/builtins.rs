@@ -395,8 +395,7 @@ impl<'a> Interp<'a> {
                 let namespace = kwarg("macro_namespace")
                     .or_else(|| args.get(1))
                     .and_then(|value| self.string_arg(st, value, span).ok().flatten());
-                // Only an explicitly named root namespace closes the search.
-                // Reject duplicate, unknown, or excess arguments before selecting it.
+                // Reject duplicate, unknown, or excess arguments before resolving dispatch.
                 if let (Some(name), Some(namespace)) = (&name, &namespace)
                     && args.len() <= 2
                     && args.len() + kwargs.len() == 2

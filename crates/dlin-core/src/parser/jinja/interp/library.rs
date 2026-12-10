@@ -28,6 +28,7 @@ pub(super) enum NamespaceFailure {
 #[derive(Debug, Default)]
 pub(crate) struct MacroLibrary {
     pub(crate) packages: HashMap<String, PackageLibrary>,
+    pub(crate) package_namespaces_complete: bool,
     macros: HashMap<Arc<str>, Arc<MacroDef>>,
     duplicates: HashSet<Arc<str>>,
     adapter_overrides: HashSet<Arc<str>>,
@@ -201,7 +202,7 @@ impl MacroLibrary {
         {
             &defaults[..]
         } else {
-            return None;
+            return self.dispatch_unqualified_default(root, name, namespace);
         };
         let default_name = format!("default__{name}");
         let search_order = order
@@ -239,6 +240,35 @@ impl MacroLibrary {
             }
         }
         None
+    }
+
+    fn dispatch_unqualified_default(
+        &self,
+        root: &str,
+        name: &str,
+        namespace: &str,
+    ) -> Option<AValue> {
+        use super::builtin_macros::{has_bundled_dispatch_override, is_dispatch_internal_package};
+
+        // This lookup is for a root node. Fusion searches each adapter and
+        // parent prefix across root and internal packages before trying
+        // default, where the root definition wins over the internal one.
+        if !self.package_namespaces_complete
+            || self.packages.contains_key(namespace)
+            || is_dispatch_internal_package(namespace)
+            || is_dispatch_internal_package(root)
+            || self
+                .packages
+                .keys()
+                .any(|package| is_dispatch_internal_package(package))
+            || self.adapter_overrides.contains(name)
+            || has_bundled_dispatch_override(name)
+        {
+            return None;
+        }
+        self.proven_macro(&format!("default__{name}"))
+            .ok()
+            .flatten()
     }
 
     fn proven_macro(&self, name: &str) -> Result<Option<AValue>, ()> {

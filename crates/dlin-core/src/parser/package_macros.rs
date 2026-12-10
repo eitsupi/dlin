@@ -86,24 +86,45 @@ pub(crate) fn discover(
     install_dir: Option<&Path>,
     root_name: &str,
     skipped: &mut Vec<SkippedInput>,
-) -> BTreeMap<String, PackageMacros> {
+) -> (BTreeMap<String, PackageMacros>, bool) {
+    let skipped_before = skipped.len();
+    let mut complete = true;
     let Ok(root) = root.canonicalize() else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), false);
     };
     let mut entries = BTreeMap::new();
-    if let Some(dir) = install_dir
-        && let Ok(children) = std::fs::read_dir(dir)
-    {
-        for entry in children.flatten() {
-            let Ok(slot) = entry.file_name().into_string() else {
-                continue;
-            };
-            if let Ok(path) = entry.path().canonicalize()
-                && path.is_dir()
-            {
-                entries.insert(slot, path);
+    if let Some(dir) = install_dir {
+        match std::fs::read_dir(dir) {
+            Ok(children) => {
+                for entry in children {
+                    let Ok(entry) = entry else {
+                        complete = false;
+                        continue;
+                    };
+                    match entry.file_type() {
+                        Ok(kind) if kind.is_dir() || kind.is_symlink() => {
+                            if let (Ok(slot), Ok(path)) =
+                                (entry.file_name().into_string(), entry.path().canonicalize())
+                                && path.is_dir()
+                            {
+                                entries.insert(slot, path);
+                            } else {
+                                complete = false;
+                            }
+                        }
+                        Err(_) => complete = false,
+                        _ => {}
+                    }
+                }
             }
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && std::fs::symlink_metadata(dir)
+                        .is_err_and(|error| error.kind() == ErrorKind::NotFound) => {}
+            Err(_) => complete = false,
         }
+    } else {
+        complete = false;
     }
     let installed_roots: BTreeSet<_> = entries.values().cloned().collect();
     let mut projects = BTreeMap::new();
@@ -167,6 +188,9 @@ pub(crate) fn discover(
                     })
                 });
             let name = name.or_else(|| hub_slot.map(str::to_owned));
+            // The hub slug is only an installation hint. An unidentified
+            // declaration or unverified installation cannot establish absence.
+            complete &= name.is_some();
             // dbt copies a local package when it cannot link it, so a local
             // declaration can also be installed in the slot named after the
             // package. The copy is used only if it declares that name.
@@ -181,6 +205,7 @@ pub(crate) fn discover(
                 _ => copied_slot.as_ref().and_then(|slot| entries.get(slot)),
             };
             let Some(path) = installed else {
+                complete = false;
                 if report_failure && let Some(name) = name {
                     let state = match install_dir {
                         Some(dir)
@@ -198,6 +223,7 @@ pub(crate) fn discover(
                 continue;
             };
             if path == &root {
+                complete = false;
                 if report_failure && let Some(slot) = hub_slot.filter(|slot| *slot != root_name) {
                     result
                         .entry(slot.to_owned())
@@ -210,6 +236,7 @@ pub(crate) fn discover(
                 .or_insert_with(|| DbtProject::load(path).ok().map(Arc::new))
                 .as_ref()
             else {
+                complete = false;
                 if report_failure && let Some(name) = &name {
                     result
                         .entry(name.clone())
@@ -222,6 +249,7 @@ pub(crate) fn discover(
                 .or(copied_slot.as_deref())
                 .filter(|slot| *slot != owner)
             {
+                complete = false;
                 if report_failure {
                     result
                         .entry(slot.to_owned())
@@ -230,12 +258,14 @@ pub(crate) fn discover(
                 continue;
             }
             if !simple_name(owner) || owner == "dbt" {
+                complete = false;
                 continue;
             }
             // The installed project's declared name supplies the namespace.
             // The lock's name identifies a slot, and local declarations
             // can independently identify the canonical source directory.
             if owner == root_name || owners.get(owner).is_some_and(|first| first != path) {
+                complete = false;
                 result.insert(owner.clone(), PackageMacros::Ambiguous);
                 continue;
             }
@@ -252,5 +282,8 @@ pub(crate) fn discover(
             }
         }
     }
-    result
+    // Fusion can load an installed project even without a matching
+    // declaration. Its namespace cannot be ruled out by this map.
+    complete &= skipped.len() == skipped_before && installed_roots.is_subset(&visited);
+    (result, complete)
 }

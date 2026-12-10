@@ -1184,12 +1184,14 @@ pub fn build_graph_report_with_macro_resolution(
     use crate::parser::package_macros::{PackageMacros, discover};
     let mut offset = files.macro_sql_files.len();
     let mut package_gaps = Vec::new();
-    for (name, package) in discover(
+    let (packages, namespaces_complete) = discover(
         project_dir,
         resolution.install_dir.as_deref(),
         project_name,
         &mut skipped,
-    ) {
+    );
+    library.package_namespaces_complete = namespaces_complete;
+    for (name, package) in packages {
         let input = match package {
             PackageMacros::Missing => {
                 package_gaps.push(ProjectGap::PackageNotInstalled {

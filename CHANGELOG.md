@@ -39,6 +39,7 @@
 - Report upstream exploration gaps in focused SQL-mode graph queries, including reached nodes with unresolved dependencies within the requested depth and skipped project inputs. Output filters preserve these diagnostics. The MCP `get_lineage` tool also reports them (#300)
 - Evaluate Jinja dependencies in generic test arguments, exposure `depends_on` entries, and YAML snapshot `relation` values (#264)
 - Render Jinja strings returned by `var()` at call time, as [dbt Fusion](https://github.com/dbt-labs/dbt-fusion) does. Variables scoped to the root project take precedence over global variables (#301)
+- Resolve dispatch into an undeclared namespace when the root default takes precedence across the indexed dbt Fusion adapters.
 - Resolve macros called through the root project's namespace. Resolve explicit `adapter.dispatch()` calls into that namespace when a default implementation is available, no adapter-specific implementation competes, and no dispatch override applies (#302)
 
 #### Column-level lineage
