@@ -260,7 +260,8 @@ impl MacroLibrary {
     }
 
     pub(super) fn dispatch(&self, name: &str, namespace: &str) -> Option<DispatchResolution> {
-        let mut candidates = self.dispatch_candidates(name, namespace)?;
+        let (root, search) = self.dispatch_search(name, namespace)?;
+        let mut candidates = self.dispatch_candidates(root, name, &search);
         let (_, first) = candidates.next()?;
         let first = first.ok()??;
         let mut assumes_bundled_absence = first.assumes_bundled_absence();
@@ -271,17 +272,18 @@ impl MacroLibrary {
             }
             assumes_bundled_absence |= candidate.assumes_bundled_absence();
         }
+        assumes_bundled_absence |= self.check_unknown_adapter(root, name, &search, &first)?;
         Some(DispatchResolution {
             callee: first.into_value()?,
             assumes_bundled_absence,
         })
     }
 
-    fn dispatch_candidates<'a>(
+    fn dispatch_search<'a>(
         &'a self,
-        name: &'a str,
+        name: &str,
         namespace: &'a str,
-    ) -> Option<impl Iterator<Item = (&'static str, DispatchOutcome<'a>)> + 'a> {
+    ) -> Option<(&'a str, DispatchSearch<'a>)> {
         if name.is_empty() || name.contains('.') {
             return None;
         }
@@ -306,17 +308,80 @@ impl MacroLibrary {
             }
             None => return None,
         };
+        Some((root, search))
+    }
+
+    fn dispatch_candidates<'a>(
+        &'a self,
+        root: &'a str,
+        name: &'a str,
+        search: &'a DispatchSearch<'a>,
+    ) -> impl Iterator<Item = (&'static str, DispatchOutcome<'a>)> + 'a {
         let internal_inventory_known = !is_dispatch_internal_package(root)
             && !self
                 .packages
                 .keys()
                 .any(|package| is_dispatch_internal_package(package));
-        Some(dispatch_adapters().iter().map(move |adapter| {
+        dispatch_adapters().iter().map(move |adapter| {
             (
                 adapter.name,
-                self.dispatch_for_adapter(root, name, &search, adapter, internal_inventory_known),
+                self.dispatch_for_adapter(root, name, search, adapter, internal_inventory_known),
             )
-        }))
+        })
+    }
+
+    /// With an unknown adapter, any registered project prefix may win.
+    /// A default in the first applicable package terminates the qualified
+    /// search and is also the fallback for a prefix with no implementation.
+    fn check_unknown_adapter(
+        &self,
+        root: &str,
+        name: &str,
+        search: &DispatchSearch<'_>,
+        first: &DispatchCandidate<'_>,
+    ) -> Option<bool> {
+        let unqualified = [root];
+        let (packages, mut assumes_bundled_absence) = match search {
+            DispatchSearch::Qualified(packages) => (packages.as_slice(), false),
+            DispatchSearch::Unqualified => (unqualified.as_slice(), true),
+        };
+        let default_name = format!("default__{name}");
+        for &package in packages {
+            if package == "dbt" {
+                if let Some(audited) = self.bundled(name) {
+                    // The existing effect model marks an audited bundled call
+                    // partial. It does not equate a project implementation to it.
+                    return (first.audited_macro() == Some(audited)).then_some(true);
+                }
+                if !self.package_namespaces_complete {
+                    return None;
+                }
+                assumes_bundled_absence = true;
+                continue;
+            }
+            let library = self.dispatch_package(package).ok()?;
+            if library.inventory_incomplete {
+                return None;
+            }
+            let implementations = library.macros.keys().filter(|registered| {
+                registered
+                    .strip_suffix(name)
+                    .and_then(|prefix| prefix.strip_suffix("__"))
+                    .is_some_and(|prefix| !prefix.is_empty())
+            });
+            for registered in implementations {
+                let candidate = library
+                    .project_candidate(package, registered, assumes_bundled_absence)
+                    .ok()??;
+                if !first.equivalent_to(&candidate) {
+                    return None;
+                }
+            }
+            if library.macros.contains_key(default_name.as_str()) {
+                return Some(assumes_bundled_absence);
+            }
+        }
+        None
     }
 
     fn dispatch_for_adapter<'a>(

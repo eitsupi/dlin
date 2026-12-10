@@ -1819,19 +1819,42 @@ fn unresolved_namespace_members_are_reported_when_used_as_callables() {
 }
 
 #[test]
-fn dispatch_ignores_prefixes_outside_the_adapter_inventory() {
-    let library = library(&[r#"
-{% macro default__choose() %}{{ ref('default') }}{% endmacro %}
-{% macro ordinary_helper__choose() %}{{ ref('ordinary') }}{% endmacro %}
-"#])
-    .with_resolution(&root_macro_resolution(), false);
-    let e = extract_dependencies(
-        r#"{{ adapter.dispatch('choose', 'root')() }}"#,
-        &library,
-        &HashMap::new(),
-    );
-    assert_eq!(ref_names(&e), ["default"]);
-    assert!(e.reasons.is_empty());
+fn dispatch_checks_prefixes_outside_the_adapter_inventory() {
+    let default = r#"{% macro default__choose() %}{{ ref('upstream') }}{% endmacro %}"#;
+    for (candidate, equivalent) in [
+        (
+            r#"{% macro sqlite__choose() %}{{ ref('different') }}{% endmacro %}"#,
+            false,
+        ),
+        (
+            r#"{% macro my__helper__choose() %}{{ ref('different') }}{% endmacro %}"#,
+            false,
+        ),
+        (
+            r#"{% macro sqlite__choose() %}{{ ref('upstream') }}{% endmacro %}"#,
+            true,
+        ),
+    ] {
+        let root = library(&[default, candidate]).with_resolution(&root_macro_resolution(), false);
+        let mut project = library(&[]).with_resolution(&root_macro_resolution(), false);
+        project.packages.insert(
+            "pkg".to_owned(),
+            PackageLibrary::Installed(Box::new(library(&[default, candidate]))),
+        );
+        for (macros, sql) in [
+            (&root, r#"{{ adapter.dispatch('choose', 'root')() }}"#),
+            (&project, r#"{{ adapter.dispatch('choose', 'pkg')() }}"#),
+        ] {
+            let extracted = extract_dependencies(sql, macros, &HashMap::new());
+            if equivalent {
+                assert_eq!(ref_names(&extracted), ["upstream"]);
+                assert!(extracted.reasons.is_empty());
+            } else {
+                assert!(extracted.refs.is_empty());
+                assert_eq!(codes(&extracted), ["unsupported_dispatch"]);
+            }
+        }
+    }
 }
 
 #[test]
@@ -2307,7 +2330,7 @@ fn dispatch_needs_complete_package_namespaces_to_skip_dbt() {
         )])),
         ..root_macro_resolution()
     };
-    let macros = library(&[default_macro]).with_resolution(&resolution, false);
+    let mut macros = library(&[default_macro]).with_resolution(&resolution, false);
     let extracted = extract_dependencies(
         r#"{{ adapter.dispatch('choose', 'pkg')() }}"#,
         &macros,
@@ -2315,4 +2338,19 @@ fn dispatch_needs_complete_package_namespaces_to_skip_dbt() {
     );
     assert!(extracted.refs.is_empty());
     assert_eq!(codes(&extracted), ["unsupported_dispatch"]);
+
+    macros.package_namespaces_complete = true;
+    let unused = extract_dependencies(
+        r#"{% set pick = adapter.dispatch('choose', 'pkg') %}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert!(unused.reasons.is_empty());
+    let called = extract_dependencies(
+        r#"{% set pick = adapter.dispatch('choose', 'pkg') %}{{ pick() }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&called), ["upstream"]);
+    assert_eq!(codes(&called), ["bundled_macro"]);
 }
