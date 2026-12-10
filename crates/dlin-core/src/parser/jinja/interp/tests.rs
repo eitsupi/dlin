@@ -2296,3 +2296,23 @@ fn merging_the_same_dispatched_callable_preserves_its_assumptions() {
     assert_eq!(codes(&result), ["bundled_macro"]);
     assert_eq!(result.reasons.len(), 2);
 }
+
+#[test]
+fn dispatch_needs_complete_package_namespaces_to_skip_dbt() {
+    let default_macro = r#"{% macro default__choose() %}{{ ref('upstream') }}{% endmacro %}"#;
+    let resolution = crate::parser::project::MacroResolution {
+        dispatch_overrides: crate::parser::project::DispatchOverrides::Orders(HashMap::from([(
+            "pkg".to_owned(),
+            Some(vec!["dbt".to_owned(), "root".to_owned()]),
+        )])),
+        ..root_macro_resolution()
+    };
+    let macros = library(&[default_macro]).with_resolution(&resolution, false);
+    let extracted = extract_dependencies(
+        r#"{{ adapter.dispatch('choose', 'pkg')() }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert!(extracted.refs.is_empty());
+    assert_eq!(codes(&extracted), ["unsupported_dispatch"]);
+}

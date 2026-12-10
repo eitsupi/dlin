@@ -1239,9 +1239,13 @@ dispatch:
             if assumes_bundled_absence && matches!(consumer, "model.picked" | "model.ordered") {
                 assert_eq!(result["status"], "partial");
                 let reasons = result["unresolved"].as_array().unwrap();
-                assert_eq!(reasons.len(), 1, "{result}");
-                assert_eq!(reasons[0]["type"], "bundled_macro");
-                assert_eq!(reasons[0]["namespace"], "dbt");
+                // picked resolves dispatch both directly and via pkg.get_pick().
+                let count = if consumer == "model.picked" { 2 } else { 1 };
+                assert_eq!(reasons.len(), count, "{result}");
+                for reason in reasons {
+                    assert_eq!(reason["type"], "bundled_macro");
+                    assert_eq!(reason["namespace"], "dbt");
+                }
             } else if expected.is_some() {
                 assert_eq!(result, complete(), "{consumer}, {config}");
             } else {

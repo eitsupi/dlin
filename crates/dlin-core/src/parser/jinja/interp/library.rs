@@ -327,17 +327,26 @@ impl MacroLibrary {
         adapter: &DispatchAdapter,
         internal_inventory_known: bool,
     ) -> DispatchOutcome<'a> {
-        let internal = |registered_name: &str, catalog| {
-            if !internal_inventory_known {
+        let internal = |registered_name: &str, catalog: Option<&'static str>| {
+            let registration = adapter.internal_registration(registered_name);
+            // Skipping a qualified dbt entry based on an absent name is
+            // only sound when undiscovered installed packages cannot add
+            // an internal registration. The audited entries still use
+            // the existing bundled effect model.
+            if !internal_inventory_known
+                || (registration.is_none()
+                    && catalog.is_none()
+                    && !self.package_namespaces_complete)
+            {
                 return Err(());
             }
-            Ok(adapter
-                .internal_registration(registered_name)
-                .map(|(owner, name)| DispatchCandidate::Internal {
+            Ok(
+                registration.map(|(owner, name)| DispatchCandidate::Internal {
                     owner,
                     name,
                     catalog,
-                }))
+                }),
+            )
         };
         match search {
             DispatchSearch::Qualified(packages) => {
