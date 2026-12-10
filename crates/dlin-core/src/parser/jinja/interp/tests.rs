@@ -1819,7 +1819,7 @@ fn unresolved_namespace_members_are_reported_when_used_as_callables() {
 }
 
 #[test]
-fn double_underscore_in_ordinary_macro_name_can_block_dispatch() {
+fn dispatch_ignores_prefixes_outside_the_adapter_inventory() {
     let library = library(&[r#"
 {% macro default__choose() %}{{ ref('default') }}{% endmacro %}
 {% macro ordinary_helper__choose() %}{{ ref('ordinary') }}{% endmacro %}
@@ -1830,8 +1830,8 @@ fn double_underscore_in_ordinary_macro_name_can_block_dispatch() {
         &library,
         &HashMap::new(),
     );
-    assert!(e.refs.is_empty());
-    assert_eq!(codes(&e), ["unsupported_dispatch"]);
+    assert_eq!(ref_names(&e), ["default"]);
+    assert!(e.reasons.is_empty());
 }
 
 #[test]
@@ -2013,7 +2013,7 @@ fn bundled_dbt_macro_results_used_as_dependencies_are_reasons() {
 fn bundled_dbt_macros_follow_the_root_project_overrides() {
     let library = library(&[r#"
 {% macro default__type_string() %}{{ ref('root_default') }}{% endmacro %}
-{% macro bigquery__type_int() %}{{ ref('wrong') }}{% endmacro %}
+{% macro bigquery__type_int() %}{{ ref('adapter_override') }}{% endmacro %}
 {% macro default__type_int() %}{{ ref('wrong') }}{% endmacro %}
 {% macro concat(fields) %}{{ ref('root_concat') }}{% endmacro %}
 "#])
@@ -2082,6 +2082,122 @@ fn bundled_dbt_macro_wrappers_pass_arguments_positionally() {
     let e = extract_dependencies("{{ dbt.hash(field='wanted') }}", &library, &HashMap::new());
     assert_eq!(ref_names(&e), ["none_left", "wanted"]);
     assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn dispatch_merges_identical_implementations_within_one_package() {
+    let mut macros = library(&[]).with_resolution(&root_macro_resolution(), false);
+    let pkg = library(&[
+        r#"{% macro default__choose(name='upstream') %}{{ ref(name) }}{% endmacro %}"#,
+        r#"
+{% macro bigquery__choose(name = 'upstream') %}{{ ref( name ) }}{% endmacro %}
+"#,
+    ]);
+    macros
+        .packages
+        .insert("pkg".to_owned(), PackageLibrary::Installed(Box::new(pkg)));
+    let extracted = extract_dependencies(
+        r#"{{ adapter.dispatch('choose', 'pkg')() }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&extracted), ["upstream"]);
+    assert!(extracted.reasons.is_empty());
+
+    // Both the Postgres adapter and its Redshift child check the root
+    // postgres__ candidate before the internal registration of that name.
+    let mut macros = library(&[
+        r#"{% macro default__get_show_indexes_sql() %}{{ ref('upstream') }}{% endmacro %}"#,
+        r#"{% macro postgres__get_show_indexes_sql() %}{{ ref('upstream') }}{% endmacro %}"#,
+    ])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    let extracted = extract_dependencies(
+        r#"{{ adapter.dispatch('get_show_indexes_sql', 'other')() }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&extracted), ["upstream"]);
+    assert_eq!(codes(&extracted), ["bundled_macro"]);
+}
+
+#[test]
+fn dispatch_requires_equivalent_and_available_candidates_for_every_adapter() {
+    let override_macro =
+        r#"{% macro bigquery__choose(name='upstream') %}{{ helper(name) }}{% endmacro %}"#;
+    for (root, pkg) in [
+        (
+            r#"{% macro default__choose(name='upstream') %}{{ ref(name) }}{% endmacro %}"#,
+            r#"{% macro bigquery__choose(name='upstream') %}{{ ref('different') }}{% endmacro %}"#,
+        ),
+        (
+            r#"{% macro default__choose(name='upstream') %}{{ helper(name) }}{% endmacro %}"#,
+            r#"{% macro bigquery__choose(name='different') %}{{ helper(name) }}{% endmacro %}"#,
+        ),
+        (
+            r#"{% macro default__choose(name=1) %}{{ helper(name) }}{% endmacro %}"#,
+            r#"{% macro bigquery__choose(name=1.0) %}{{ helper(name) }}{% endmacro %}"#,
+        ),
+        (
+            r#"{% macro default__choose(name='upstream') %}{{ helper(name) }}{% endmacro %}"#,
+            r#"{% macro bigquery__choose(other='upstream') %}{{ helper(other) }}{% endmacro %}"#,
+        ),
+    ] {
+        let macros = library(&[root, pkg]).with_resolution(&root_macro_resolution(), false);
+        let extracted = extract_dependencies(
+            r#"{{ adapter.dispatch('choose', 'root')() }}"#,
+            &macros,
+            &HashMap::new(),
+        );
+        assert!(extracted.refs.is_empty());
+        assert_eq!(codes(&extracted), ["unsupported_dispatch"]);
+    }
+    for package in [
+        PackageLibrary::Installed(Box::new(library(&[
+            r#"{% macro default__choose(name='upstream') %}{{ helper(name) }}{% endmacro %}"#,
+        ]))),
+        PackageLibrary::Installed(Box::new(library(&[]))),
+    ] {
+        let mut macros = library(&[
+            override_macro,
+            r#"{% macro helper(name) %}{{ ref(name) }}{% endmacro %}"#,
+        ])
+        .with_resolution(&root_macro_resolution(), false);
+        macros.packages.insert("pkg".to_owned(), package);
+        let extracted = extract_dependencies(
+            r#"{{ adapter.dispatch('choose', 'pkg')() }}"#,
+            &macros,
+            &HashMap::new(),
+        );
+        assert!(extracted.refs.is_empty());
+        assert_eq!(codes(&extracted), ["unsupported_dispatch"]);
+    }
+}
+
+#[test]
+fn dispatch_stops_at_an_incomplete_earlier_package() {
+    let default_macro = r#"{% macro default__choose() %}{{ ref('upstream') }}{% endmacro %}"#;
+    let resolution = crate::parser::project::MacroResolution {
+        dispatch_overrides: crate::parser::project::DispatchOverrides::Orders(HashMap::from([(
+            "pkg".to_owned(),
+            Some(vec!["pkg".to_owned(), "root".to_owned()]),
+        )])),
+        ..root_macro_resolution()
+    };
+    let mut macros = library(&[default_macro]).with_resolution(&resolution, false);
+    let mut package = library(&[default_macro, r#"{% macro broken( %}"#]);
+    package.mark_incomplete(false);
+    macros.packages.insert(
+        "pkg".to_owned(),
+        PackageLibrary::Installed(Box::new(package)),
+    );
+    let extracted = extract_dependencies(
+        r#"{{ adapter.dispatch('choose', 'pkg')() }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert!(extracted.refs.is_empty());
+    assert_eq!(codes(&extracted), ["unsupported_dispatch"]);
 }
 
 #[test]

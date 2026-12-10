@@ -54,8 +54,7 @@ pub(crate) struct BuiltinMacro {
     pub(crate) params: &'static [&'static str],
     /// The audited definitions, as `(package, name)`: the wrapper and every
     /// `<prefix>__<name>` implementation. The check script reads these rows.
-    #[cfg_attr(not(test), allow(dead_code))]
-    audited: &'static [(&'static str, &'static str)],
+    pub(super) audited: &'static [(&'static str, &'static str)],
 }
 
 pub(crate) const CATALOG: &[BuiltinMacro] = &[
@@ -113,14 +112,27 @@ pub(crate) fn is_bundled_package(name: &str) -> bool {
     BUNDLED_PACKAGES.contains(&name)
 }
 
-// A name-only upper bound across all bundled adapters at FUSION_REVISION,
-// independent of which definitions have been audited for effects. The rows
-// include every suffix that a bundled registration can reach before the
-// default prefix. Absence is evidence only for that Fusion inventory.
+pub(super) struct DispatchAdapter {
+    pub(super) name: &'static str,
+    pub(super) prefixes: &'static [&'static str],
+    internal_packages: &'static [&'static str],
+}
+
+// Prefixed registrations from the fixed Fusion inventory, independent of
+// whether those implementations have been audited for dependency effects.
 include!("../../../../data/fusion/dispatch_overrides.rs");
 
-pub(super) fn has_bundled_dispatch_override(name: &str) -> bool {
-    DISPATCH_OVERRIDE_NAMES.binary_search(&name).is_ok()
+pub(super) fn dispatch_adapters() -> &'static [DispatchAdapter] {
+    DISPATCH_ADAPTERS
+}
+
+impl DispatchAdapter {
+    pub(super) fn internal_registration(&self, name: &str) -> Option<(&'static str, &'static str)> {
+        self.internal_packages.iter().find_map(|owner| {
+            let index = DISPATCH_REGISTRATIONS.binary_search(&(*owner, name)).ok()?;
+            Some(DISPATCH_REGISTRATIONS[index])
+        })
+    }
 }
 
 pub(super) fn is_dispatch_internal_package(package: &str) -> bool {
@@ -152,7 +164,7 @@ mod tests {
     #[test]
     fn revision_is_a_full_commit_id() {
         assert_eq!(DISPATCH_INDEX_REVISION, FUSION_REVISION);
-        assert!(DISPATCH_OVERRIDE_NAMES.is_sorted());
+        assert!(DISPATCH_REGISTRATIONS.is_sorted());
         assert!(DISPATCH_INTERNAL_PACKAGES.is_sorted());
         assert_eq!(FUSION_REVISION.len(), 40);
         assert!(FUSION_REVISION.bytes().all(|b| b.is_ascii_hexdigit()));

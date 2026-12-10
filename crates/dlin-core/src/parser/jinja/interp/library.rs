@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::builtin_macros::{DispatchAdapter, dispatch_adapters, is_dispatch_internal_package};
 use super::convert::parse_macro_file;
 use super::ir::{MacroDef, SourceId, Stmt};
 use super::value::{AValue, Builtin, Closure, MacroRef};
@@ -29,6 +30,91 @@ pub(super) struct DispatchResolution {
     pub(super) assumes_bundled_absence: bool,
 }
 
+enum DispatchSearch<'a> {
+    Qualified(Vec<&'a str>),
+    Unqualified,
+}
+
+enum DispatchCandidate<'a> {
+    Project {
+        owner: &'a str,
+        definition: &'a Arc<MacroDef>,
+        assumes_bundled_absence: bool,
+    },
+    Internal {
+        owner: &'static str,
+        name: &'static str,
+        // The existing audited dbt effect model applies to qualified lookup.
+        catalog: Option<&'static str>,
+    },
+}
+
+impl DispatchCandidate<'_> {
+    fn audited_macro(&self) -> Option<&'static str> {
+        if let Self::Internal {
+            owner,
+            name,
+            catalog: Some(catalog),
+        } = self
+            && super::builtin_macros::lookup(catalog)?
+                .audited
+                .contains(&(*owner, *name))
+        {
+            return Some(catalog);
+        }
+        None
+    }
+
+    fn equivalent_to(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Project {
+                    owner, definition, ..
+                },
+                Self::Project {
+                    owner: other_owner,
+                    definition: other_definition,
+                    ..
+                },
+            ) => {
+                owner == other_owner
+                    && (Arc::ptr_eq(definition, other_definition)
+                        || definition.same_implementation(other_definition))
+            }
+            _ => self
+                .audited_macro()
+                .is_some_and(|name| other.audited_macro() == Some(name)),
+        }
+    }
+
+    fn assumes_bundled_absence(&self) -> bool {
+        matches!(
+            self,
+            Self::Project {
+                assumes_bundled_absence: true,
+                ..
+            }
+        )
+    }
+
+    fn into_value(self) -> Option<AValue> {
+        match self {
+            Self::Project { definition, .. } => Some(AValue::Macro(MacroRef {
+                def: definition.clone(),
+                closure: Closure::Project,
+                dispatch_assumptions: None,
+            })),
+            internal => internal
+                .audited_macro()
+                .map(|name| AValue::Builtin(Builtin::DbtMacroImplementation(name))),
+        }
+    }
+}
+
+// A successful lookup with no implementation is distinct from a lookup
+// blocked by an unknown or ambiguous earlier registration.
+type DispatchOutcome<'a> = Result<Option<DispatchCandidate<'a>>, ()>;
+
 /// The macros defined in the project's macro files.
 #[derive(Debug, Default)]
 pub(crate) struct MacroLibrary {
@@ -36,7 +122,6 @@ pub(crate) struct MacroLibrary {
     pub(crate) package_namespaces_complete: bool,
     macros: HashMap<Arc<str>, Arc<MacroDef>>,
     duplicates: HashSet<Arc<str>>,
-    adapter_overrides: HashSet<Arc<str>>,
     resolution: Option<MacroResolution>,
     inventory_incomplete: bool,
     /// String literals of the expressions assigned to each variable name in
@@ -63,17 +148,6 @@ impl MacroLibrary {
                     super::eval::collect_set_literals(&template.body, &mut library.set_literals);
                     for stmt in template.body {
                         if let Stmt::Macro(def) = stmt {
-                            for (index, delimiter) in def.name.as_bytes().windows(2).enumerate() {
-                                if delimiter == b"__"
-                                    && index != 0
-                                    && &def.name[..index] != "default"
-                                {
-                                    // Any adapter prefix is possible without an adapter input.
-                                    library
-                                        .adapter_overrides
-                                        .insert(Arc::from(&def.name[index + 2..]));
-                                }
-                            }
                             match library.macros.entry(def.name.clone()) {
                                 std::collections::hash_map::Entry::Vacant(entry) => {
                                     entry.insert(def);
@@ -186,116 +260,170 @@ impl MacroLibrary {
     }
 
     pub(super) fn dispatch(&self, name: &str, namespace: &str) -> Option<DispatchResolution> {
+        let mut candidates = self.dispatch_candidates(name, namespace)?;
+        let (_, first) = candidates.next()?;
+        let first = first.ok()??;
+        let mut assumes_bundled_absence = first.assumes_bundled_absence();
+        for (_, outcome) in candidates {
+            let candidate = outcome.ok()??;
+            if !first.equivalent_to(&candidate) {
+                return None;
+            }
+            assumes_bundled_absence |= candidate.assumes_bundled_absence();
+        }
+        Some(DispatchResolution {
+            callee: first.into_value()?,
+            assumes_bundled_absence,
+        })
+    }
+
+    fn dispatch_candidates<'a>(
+        &'a self,
+        name: &'a str,
+        namespace: &'a str,
+    ) -> Option<impl Iterator<Item = (&'static str, DispatchOutcome<'a>)> + 'a> {
         if name.is_empty() || name.contains('.') {
             return None;
         }
         let resolution = self.resolution.as_ref()?;
-        let order = resolution.dispatch_overrides.order(namespace).ok()?;
         let root = resolution.root_namespace.as_str();
-        let defaults = [root, namespace];
-        let fallback = if order.is_some() {
-            &defaults[..0]
-        } else if self.is_root(namespace) {
-            &defaults[..1]
-        } else if namespace == "dbt" {
-            // The root project, then the bundled packages.
-            &defaults[..]
-        } else if namespace != "dbt"
-            && matches!(
-                self.packages.get(namespace),
-                Some(PackageLibrary::Installed(_))
-            )
-        {
-            &defaults[..]
-        } else {
-            return self
-                .dispatch_unqualified_default(root, name, namespace)
-                .map(|callee| DispatchResolution {
-                    callee,
-                    assumes_bundled_absence: true,
-                });
-        };
-        let default_name = format!("default__{name}");
-        let search_order = order
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .chain(fallback.iter().copied());
-        for package in search_order {
-            if package != "dbt" && super::builtin_macros::is_bundled_package(package) {
-                // Whether dbt Fusion treats it as bundled depends on the
-                // adapter.
-                return None;
-            }
-            if package == "dbt" {
-                // Every bundled implementation of a catalog entry is
-                // audited, so whichever an adapter selects is known.
-                return self.bundled(name).map(|name| DispatchResolution {
-                    callee: AValue::Builtin(Builtin::DbtMacroImplementation(name)),
-                    assumes_bundled_absence: false,
-                });
-            }
-            let library = if self.is_root(package) {
-                self
-            } else if package != "dbt"
-                && let Some(PackageLibrary::Installed(library)) = self.packages.get(package)
+        let search = match resolution.dispatch_overrides.order(namespace).ok()? {
+            Some(order) => DispatchSearch::Qualified(order.iter().map(String::as_str).collect()),
+            None if self.is_root(namespace) => DispatchSearch::Qualified(vec![root]),
+            None if namespace == "dbt"
+                || matches!(
+                    self.packages.get(namespace),
+                    Some(PackageLibrary::Installed(_))
+                ) =>
             {
-                library.as_ref()
-            } else {
-                return None;
-            };
-            if library.adapter_overrides.contains(name) {
-                return None;
+                DispatchSearch::Qualified(vec![root, namespace])
             }
-            if let Some(callee) = library.proven_macro(&default_name).ok()? {
-                return Some(DispatchResolution {
-                    callee,
-                    assumes_bundled_absence: false,
-                });
+            None if self.package_namespaces_complete
+                && !self.packages.contains_key(namespace)
+                && !is_dispatch_internal_package(namespace) =>
+            {
+                DispatchSearch::Unqualified
             }
-        }
-        None
-    }
-
-    fn dispatch_unqualified_default(
-        &self,
-        root: &str,
-        name: &str,
-        namespace: &str,
-    ) -> Option<AValue> {
-        use super::builtin_macros::{has_bundled_dispatch_override, is_dispatch_internal_package};
-
-        // This lookup is for a root node. Fusion searches each adapter and
-        // parent prefix across root and internal packages before trying
-        // default, where the root definition wins over the internal one.
-        if !self.package_namespaces_complete
-            || self.packages.contains_key(namespace)
-            || is_dispatch_internal_package(namespace)
-            || is_dispatch_internal_package(root)
-            || self
+            None => return None,
+        };
+        let internal_inventory_known = !is_dispatch_internal_package(root)
+            && !self
                 .packages
                 .keys()
-                .any(|package| is_dispatch_internal_package(package))
-            || self.adapter_overrides.contains(name)
-            || has_bundled_dispatch_override(name)
-        {
-            return None;
-        }
-        self.proven_macro(&format!("default__{name}"))
-            .ok()
-            .flatten()
+                .any(|package| is_dispatch_internal_package(package));
+        Some(dispatch_adapters().iter().map(move |adapter| {
+            (
+                adapter.name,
+                self.dispatch_for_adapter(root, name, &search, adapter, internal_inventory_known),
+            )
+        }))
     }
 
-    fn proven_macro(&self, name: &str) -> Result<Option<AValue>, ()> {
+    fn dispatch_for_adapter<'a>(
+        &'a self,
+        root: &'a str,
+        name: &str,
+        search: &DispatchSearch<'a>,
+        adapter: &DispatchAdapter,
+        internal_inventory_known: bool,
+    ) -> DispatchOutcome<'a> {
+        let internal = |registered_name: &str, catalog| {
+            if !internal_inventory_known {
+                return Err(());
+            }
+            Ok(adapter
+                .internal_registration(registered_name)
+                .map(|(owner, name)| DispatchCandidate::Internal {
+                    owner,
+                    name,
+                    catalog,
+                }))
+        };
+        match search {
+            DispatchSearch::Qualified(packages) => {
+                // With a named search order, each package has priority over
+                // every prefix in the next package.
+                let mut assumes_bundled_absence = false;
+                for &package in packages {
+                    if package == "dbt" {
+                        for prefix in adapter.prefixes {
+                            let registered_name = format!("{prefix}__{name}");
+                            if let Some(candidate) = internal(&registered_name, self.bundled(name))?
+                            {
+                                return Ok(Some(candidate));
+                            }
+                        }
+                        assumes_bundled_absence = true;
+                    } else {
+                        let library = self.dispatch_package(package)?;
+                        for prefix in adapter.prefixes {
+                            let registered_name = format!("{prefix}__{name}");
+                            if let Some(candidate) = library.project_candidate(
+                                package,
+                                &registered_name,
+                                assumes_bundled_absence,
+                            )? {
+                                return Ok(Some(candidate));
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            DispatchSearch::Unqualified => {
+                // For a root node, Fusion checks root then internal at each
+                // prefix before moving to the next prefix.
+                if !internal_inventory_known {
+                    return Err(());
+                }
+                let mut assumes_bundled_absence = false;
+                for prefix in adapter.prefixes {
+                    let registered_name = format!("{prefix}__{name}");
+                    if let Some(candidate) =
+                        self.project_candidate(root, &registered_name, assumes_bundled_absence)?
+                    {
+                        return Ok(Some(candidate));
+                    }
+                    if let Some(candidate) = internal(&registered_name, None)? {
+                        return Ok(Some(candidate));
+                    }
+                    assumes_bundled_absence = true;
+                }
+                // The index only covers prefixed registrations. A bare
+                // fallback remains outside the established lookup.
+                Err(())
+            }
+        }
+    }
+
+    fn dispatch_package(&self, package: &str) -> Result<&Self, ()> {
+        if is_dispatch_internal_package(package) {
+            // A named non-dbt package can be hidden by Fusion's internal
+            // package registry for some adapters.
+            return Err(());
+        }
+        if self.is_root(package) {
+            return Ok(self);
+        }
+        match self.packages.get(package) {
+            Some(PackageLibrary::Installed(library)) => Ok(library),
+            _ => Err(()),
+        }
+    }
+
+    fn project_candidate<'a>(
+        &'a self,
+        owner: &'a str,
+        name: &str,
+        assumes_bundled_absence: bool,
+    ) -> DispatchOutcome<'a> {
         if self.inventory_incomplete || self.duplicates.contains(name) {
             return Err(());
         }
-        Ok(self.get(name).map(|def| {
-            AValue::Macro(MacroRef {
-                def: def.clone(),
-                closure: Closure::Project,
-                dispatch_assumptions: None,
-            })
+        Ok(self.get(name).map(|definition| DispatchCandidate::Project {
+            owner,
+            definition,
+            assumes_bundled_absence,
         }))
     }
 

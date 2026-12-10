@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use minijinja::Value;
+use minijinja::value::ValueKind;
 
 /// Index of a source file in a [`super::library::MacroLibrary`] or of the
 /// template being analysed.
@@ -49,6 +50,26 @@ impl Span {
 pub(crate) struct Expr {
     pub(crate) kind: ExprKind,
     pub(crate) span: Span,
+}
+
+// Structural equality of executable IR ignores source locations.
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.kind, &other.kind) {
+            (ExprKind::Const(left), ExprKind::Const(right)) if left.kind() == right.kind() => {
+                match left.kind() {
+                    // Value equality coerces numeric representations, but
+                    // rendering or a test such as 'integer' can distinguish them.
+                    ValueKind::Number => left.to_string() == right.to_string(),
+                    ValueKind::Bool | ValueKind::None => left == right,
+                    ValueKind::String => left.is_safe() == right.is_safe() && left == right,
+                    _ => false,
+                }
+            }
+            (ExprKind::Const(_), _) | (_, ExprKind::Const(_)) => false,
+            (left, right) => left == right,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +126,7 @@ impl BinOp {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ExprKind {
     Var(Arc<str>),
     Const(Value),
@@ -165,7 +186,13 @@ pub(crate) struct Call {
     pub(crate) span: Span,
 }
 
-#[derive(Debug, Clone)]
+impl PartialEq for Call {
+    fn eq(&self, other: &Self) -> bool {
+        self.callee == other.callee && self.args == other.args
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Arg {
     Pos(Expr),
     Kw(Arc<str>, Expr),
@@ -188,7 +215,7 @@ impl Arg {
 }
 
 /// The left-hand side of an assignment or a loop target.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Target {
     Name(Arc<str>),
     Tuple(Vec<Target>),
@@ -212,7 +239,7 @@ impl Target {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct MacroDef {
     pub(crate) name: Arc<str>,
     pub(crate) params: Vec<Arc<str>>,
@@ -224,6 +251,13 @@ pub(crate) struct MacroDef {
 }
 
 impl MacroDef {
+    /// Compare dispatch implementations after the resolver has matched their
+    /// owning packages. The outer name is the registration key. Names of
+    /// nested macros remain part of the body.
+    pub(crate) fn same_implementation(&self, other: &Self) -> bool {
+        self.params == other.params && self.defaults == other.defaults && self.body == other.body
+    }
+
     /// The default expression of a parameter, if it has one.
     pub(crate) fn default_for(&self, index: usize) -> Option<&Expr> {
         let first = self.params.len().checked_sub(self.defaults.len())?;
@@ -286,6 +320,106 @@ pub(crate) enum Stmt {
         exprs: Vec<Expr>,
         body: Vec<Stmt>,
     },
+}
+
+impl PartialEq for Stmt {
+    fn eq(&self, other: &Self) -> bool {
+        use Stmt::*;
+        match (self, other) {
+            (Emit(a), Emit(b)) | (Do(a), Do(b)) => a == b,
+            (Raw(a), Raw(b)) => a == b,
+            (
+                For {
+                    target,
+                    iter,
+                    filter,
+                    recursive,
+                    body,
+                    else_body,
+                    span: _,
+                },
+                For {
+                    target: other_target,
+                    iter: other_iter,
+                    filter: other_filter,
+                    recursive: other_recursive,
+                    body: other_body,
+                    else_body: other_else,
+                    span: _,
+                },
+            ) => {
+                (target, iter, filter, recursive, body, else_body)
+                    == (
+                        other_target,
+                        other_iter,
+                        other_filter,
+                        other_recursive,
+                        other_body,
+                        other_else,
+                    )
+            }
+            (
+                If {
+                    cond,
+                    then,
+                    otherwise,
+                },
+                If {
+                    cond: other_cond,
+                    then: other_then,
+                    otherwise: other_else,
+                },
+            ) => (cond, then, otherwise) == (other_cond, other_then, other_else),
+            (
+                With { assignments, body },
+                With {
+                    assignments: other_assignments,
+                    body: other_body,
+                },
+            ) => (assignments, body) == (other_assignments, other_body),
+            (
+                Set { target, expr },
+                Set {
+                    target: other_target,
+                    expr: other_expr,
+                },
+            ) => (target, expr) == (other_target, other_expr),
+            (
+                SetBlock {
+                    target,
+                    filter,
+                    body,
+                },
+                SetBlock {
+                    target: other_target,
+                    filter: other_filter,
+                    body: other_body,
+                },
+            ) => (target, filter, body) == (other_target, other_filter, other_body),
+            (
+                FilterBlock { filter, body },
+                FilterBlock {
+                    filter: other_filter,
+                    body: other_body,
+                },
+            ) => (filter, body) == (other_filter, other_body),
+            (Macro(a), Macro(b)) => a == b,
+            (
+                CallBlock { call, caller },
+                CallBlock {
+                    call: other_call,
+                    caller: other_caller,
+                },
+            ) => (call, caller) == (other_call, other_caller),
+            (Break, Break) | (Continue, Continue) => true,
+            // These nodes omit parts of the source AST. A matching IR
+            // fragment cannot establish equality of separate implementations.
+            (AutoEscape { .. }, AutoEscape { .. }) | (Unsupported { .. }, Unsupported { .. }) => {
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A converted template.
