@@ -460,7 +460,7 @@ impl<'a> Interp<'a> {
                 // reason of its own, since the audit holds for one revision
                 // of dbt Fusion only. The conditions of the path are not
                 // recorded with it: they select no dependency here.
-                self.record_bundled_macro(name, span);
+                self.rec.add_causes(&self.bundled_macro_cause(name, span));
                 let values: Vec<AValue> = args
                     .into_iter()
                     .chain(kwargs.into_iter().map(|(_, value)| value))
@@ -482,19 +482,21 @@ impl<'a> Interp<'a> {
 
     fn resolve_dispatch(&mut self, name: &str, namespace: &str, span: Span) -> Option<AValue> {
         let resolution = self.library.dispatch(name, namespace)?;
-        if resolution.assumes_bundled_absence {
-            self.record_bundled_macro(name, span);
+        let mut callee = resolution.callee;
+        if resolution.assumes_bundled_absence
+            && let AValue::Macro(target) = &mut callee
+        {
+            target.dispatch_assumptions = Some(self.bundled_macro_cause(name, span));
         }
-        Some(resolution.callee)
+        Some(callee)
     }
 
-    fn record_bundled_macro(&mut self, name: &str, span: Span) {
-        self.rec
-            .add_causes(&Causes::one(DependencyReason::BundledMacro {
-                namespace: "dbt".to_owned(),
-                macro_name: name.to_owned(),
-                at: self.site(span),
-            }));
+    fn bundled_macro_cause(&self, name: &str, span: Span) -> Causes {
+        Causes::one(DependencyReason::BundledMacro {
+            namespace: "dbt".to_owned(),
+            macro_name: name.to_owned(),
+            at: self.site(span),
+        })
     }
 
     pub(super) fn accept(

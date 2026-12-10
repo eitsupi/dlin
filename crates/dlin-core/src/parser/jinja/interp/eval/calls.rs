@@ -179,16 +179,26 @@ impl<'a> Interp<'a> {
         call: &Call,
     ) -> Ev<AValue> {
         let span = call.span;
-        match callee {
-            AValue::Macro(def) => self.invoke(st, def, args, kwargs, caller, span),
-            AValue::Builtin(Builtin::DbtMacro(name) | Builtin::DbtMacroImplementation(name))
-                if caller.is_some() =>
-            {
-                let causes = self.unsupported(format!("call block of dbt.{name}"), span);
+        if caller.is_some() {
+            let unsupported = match &callee {
+                AValue::Macro(target) if target.dispatch_assumptions.is_some() => Some(format!(
+                    "call block of dispatched macro {}",
+                    target.def.name
+                )),
+                AValue::Builtin(
+                    Builtin::DbtMacro(name) | Builtin::DbtMacroImplementation(name),
+                ) => Some(format!("call block of dbt.{name}")),
+                _ => None,
+            };
+            if let Some(construct) = unsupported {
+                let causes = self.unsupported(construct, span);
                 self.record_used(st, &causes);
                 st.clobber_reachable(args.iter().chain(kwargs.iter().map(|(_, v)| v)), &causes);
-                Ok(AValue::Unknown(causes))
+                return Ok(AValue::Unknown(causes));
             }
+        }
+        match callee {
+            AValue::Macro(def) => self.invoke(st, def, args, kwargs, caller, span),
             AValue::Builtin(builtin) => self.builtin(st, builtin, args, kwargs, call),
             AValue::Unknown(causes) => {
                 // The callee is chosen by an unknown value.
@@ -346,6 +356,9 @@ impl<'a> Interp<'a> {
         frame.assign(Arc::from("kwargs"), kwargs_value);
         if let Some(caller) = caller {
             frame.assign(Arc::from("caller"), caller);
+        }
+        if let Some(assumptions) = &target.dispatch_assumptions {
+            self.rec.add_causes(assumptions);
         }
         let flow = self.exec_block(frame, &def.body)?;
         let fallback = Causes::default();

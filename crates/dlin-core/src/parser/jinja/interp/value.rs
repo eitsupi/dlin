@@ -63,6 +63,20 @@ pub(crate) type HeapId = u32;
 pub(crate) struct MacroRef {
     pub(crate) def: Arc<MacroDef>,
     pub(crate) closure: Closure,
+    /// Assumptions made when selecting this callable, reported on execution.
+    pub(crate) dispatch_assumptions: Option<Causes>,
+}
+
+impl MacroRef {
+    fn same_target(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.def, &other.def)
+            && match (&self.closure, &other.closure) {
+                (Closure::Project, Closure::Project)
+                | (Closure::TemplateRoot, Closure::TemplateRoot) => true,
+                (Closure::Captured(a), Closure::Captured(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
 }
 
 /// What a macro's body can see besides its arguments.
@@ -149,13 +163,7 @@ impl AValue {
             (AValue::Unknown(a), AValue::Unknown(b)) => a == b,
             (AValue::Heap(a), AValue::Heap(b)) => a == b,
             (AValue::Macro(a), AValue::Macro(b)) => {
-                Arc::ptr_eq(&a.def, &b.def)
-                    && match (&a.closure, &b.closure) {
-                        (Closure::Project, Closure::Project) => true,
-                        (Closure::TemplateRoot, Closure::TemplateRoot) => true,
-                        (Closure::Captured(x), Closure::Captured(y)) => Arc::ptr_eq(x, y),
-                        _ => false,
-                    }
+                a.same_target(b) && a.dispatch_assumptions == b.dispatch_assumptions
             }
             (AValue::Builtin(a), AValue::Builtin(b)) => a == b,
             (AValue::MacroNamespace(a), AValue::MacroNamespace(b)) => a == b,
@@ -408,6 +416,16 @@ impl State {
 pub(crate) fn merge_value(a: &AValue, b: &AValue, causes: &Causes) -> AValue {
     if a.same(b) {
         return a.clone();
+    }
+    if let (AValue::Macro(a), AValue::Macro(b)) = (a, b)
+        && a.same_target(b)
+    {
+        let mut merged = a.clone();
+        merged.dispatch_assumptions = match (&a.dispatch_assumptions, &b.dispatch_assumptions) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.as_ref().or(b.as_ref()).cloned(),
+        };
+        return AValue::Macro(merged);
     }
     let mut merged = if causes.is_empty() {
         unexplained_merge()

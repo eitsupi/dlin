@@ -501,6 +501,7 @@ impl<'a> Interp<'a> {
             return Some(AValue::Macro(MacroRef {
                 def: def.clone(),
                 closure: Closure::Project,
+                dispatch_assumptions: None,
             }));
         }
         let builtin = match name {

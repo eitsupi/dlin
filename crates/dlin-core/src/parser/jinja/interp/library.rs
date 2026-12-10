@@ -138,6 +138,7 @@ impl MacroLibrary {
                 AValue::Macro(MacroRef {
                     def: def.clone(),
                     closure: Closure::Project,
+                    dispatch_assumptions: None,
                 })
             })
             .ok_or(if self.is_root(namespace) {
@@ -293,6 +294,7 @@ impl MacroLibrary {
             AValue::Macro(MacroRef {
                 def: def.clone(),
                 closure: Closure::Project,
+                dispatch_assumptions: None,
             })
         }))
     }
