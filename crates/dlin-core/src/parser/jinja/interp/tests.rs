@@ -1858,6 +1858,41 @@ fn dispatch_checks_prefixes_outside_the_adapter_inventory() {
 }
 
 #[test]
+fn dispatch_checks_the_default_even_if_every_indexed_adapter_has_an_override() {
+    let mut definitions: Vec<_> = super::builtin_macros::dispatch_adapters()
+        .iter()
+        .map(|adapter| {
+            format!(
+                r#"{{% macro {}__choose() %}}{{{{ ref('upstream') }}}}{{% endmacro %}}"#,
+                adapter.name
+            )
+        })
+        .collect();
+    for fallback in [
+        r#"{% macro default__choose() %}{{ ref('upstream') }}{% endmacro %}"#,
+        r#"{% macro default__choose() %}{{ ref('different') }}{% endmacro %}"#,
+        "",
+    ] {
+        definitions.push(fallback.to_owned());
+        let sources: Vec<_> = definitions.iter().map(String::as_str).collect();
+        let macros = library(&sources).with_resolution(&root_macro_resolution(), false);
+        let result = extract_dependencies(
+            r#"{{ adapter.dispatch('choose', 'root')() }}"#,
+            &macros,
+            &HashMap::new(),
+        );
+        if fallback.contains("upstream") {
+            assert_eq!(ref_names(&result), ["upstream"]);
+            assert!(result.reasons.is_empty());
+        } else {
+            assert!(result.refs.is_empty());
+            assert_eq!(codes(&result), ["unsupported_dispatch"]);
+        }
+        definitions.pop();
+    }
+}
+
+#[test]
 fn string_membership_tracks_container_contents_and_nested_unknowns() {
     let e = extract(
         r#"

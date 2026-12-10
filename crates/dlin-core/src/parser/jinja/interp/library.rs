@@ -367,7 +367,7 @@ impl MacroLibrary {
                 registered
                     .strip_suffix(name)
                     .and_then(|prefix| prefix.strip_suffix("__"))
-                    .is_some_and(|prefix| !prefix.is_empty())
+                    .is_some_and(|prefix| !prefix.is_empty() && prefix != "default")
             });
             for registered in implementations {
                 let candidate = library
@@ -377,8 +377,13 @@ impl MacroLibrary {
                     return None;
                 }
             }
-            if library.macros.contains_key(default_name.as_str()) {
-                return Some(assumes_bundled_absence);
+            if let Some(default) = library
+                .project_candidate(package, &default_name, assumes_bundled_absence)
+                .ok()?
+            {
+                return first
+                    .equivalent_to(&default)
+                    .then_some(assumes_bundled_absence);
             }
         }
         None
