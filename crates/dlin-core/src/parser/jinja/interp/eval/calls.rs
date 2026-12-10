@@ -315,6 +315,15 @@ impl<'a> Interp<'a> {
         let mut frame = State::new(scopes, heap, Output::Known(String::new()), st.path.clone());
         let mut positional = args.into_iter();
         let mut bind_error = None;
+        let before_defaults = (target.dispatch_assumptions.is_some() && !def.defaults.is_empty())
+            .then(|| {
+                (
+                    self.rec.decisions.len(),
+                    self.rec.reasons.len(),
+                    self.rec.config.clone(),
+                    self.rec.materialized_unknown,
+                )
+            });
         // An unknown `**kwargs` may supply any parameter that is not given
         // positionally.
         let unknown_kwargs = kwargs
@@ -341,6 +350,25 @@ impl<'a> Interp<'a> {
             };
             frame.assign(param.clone(), value);
         }
+        // A default expression can add dependencies or config before a
+        // later default aborts. The retained effects still depend on the
+        // selected implementation even when its body will not run.
+        if let Some(assumptions) = &target.dispatch_assumptions
+            && (bind_error.is_none()
+                || before_defaults.is_some_and(
+                    |(decisions, reasons, config, materialized_unknown)| {
+                        self.rec.decisions[decisions..]
+                            .iter()
+                            .any(|decision| decision.outcome != DecisionOutcome::SkippedKnownFalse)
+                            || self.rec.reasons.len() != reasons
+                            || self.rec.config.materialized != config.materialized
+                            || self.rec.config.tags != config.tags
+                            || self.rec.materialized_unknown != materialized_unknown
+                    },
+                ))
+        {
+            self.rec.add_causes(assumptions);
+        }
         if let Some(signal) = bind_error {
             st.heap = frame.heap;
             return Err(signal);
@@ -356,9 +384,6 @@ impl<'a> Interp<'a> {
         frame.assign(Arc::from("kwargs"), kwargs_value);
         if let Some(caller) = caller {
             frame.assign(Arc::from("caller"), caller);
-        }
-        if let Some(assumptions) = &target.dispatch_assumptions {
-            self.rec.add_causes(assumptions);
         }
         let flow = self.exec_block(frame, &def.body)?;
         let fallback = Causes::default();

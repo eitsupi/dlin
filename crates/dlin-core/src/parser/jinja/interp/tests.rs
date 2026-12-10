@@ -2135,6 +2135,25 @@ fn dispatch_assumptions_follow_the_callable_until_its_body_runs() {
 }
 
 #[test]
+fn dispatched_defaults_keep_the_assumption_when_they_register_dependencies() {
+    let mut macros = library(&[r#"
+{% macro default__choose(relation=ref('upstream')) %}{{ relation }}{% endmacro %}
+{% macro default__abort(relation=ref('upstream'), fail=exceptions.raise_compiler_error('stop')) %}{{ ref('unreached') }}{% endmacro %}
+"#])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+
+    for sql in [
+        r#"{{ adapter.dispatch('choose', 'other')() }}"#,
+        r#"{{ adapter.dispatch('abort', 'other')() }}"#,
+    ] {
+        let result = extract_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(ref_names(&result), ["upstream"]);
+        assert_eq!(codes(&result), ["bundled_macro"]);
+    }
+}
+
+#[test]
 fn merging_the_same_dispatched_callable_preserves_its_assumptions() {
     let mut macros =
         library(&[r#"{% macro default__choose() %}{{ ref('upstream') }}{% endmacro %}"#])
