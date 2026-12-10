@@ -206,13 +206,10 @@ pub enum DependencyReason<L> {
         macro_name: String,
         at: L,
     },
-    /// A call that reached the implementations dbt bundles for one of a
-    /// few internal macros, such as `dbt.type_string()`. They were audited
-    /// for the bundled adapters of a fixed revision of dbt Fusion and add no
-    /// model dependency there; another version of dbt, or another adapter,
-    /// may select an implementation that does. The namespace is always
-    /// `dbt`, the namespace the implementations are dispatched in, whatever
-    /// the call names.
+    /// A call whose dependency result depends on the bundled macros of a
+    /// fixed dbt Fusion revision, either through an audited implementation
+    /// or through the absence of a higher-priority bundled registration.
+    /// The namespace is always `dbt` and the macro is the name being resolved.
     BundledMacro {
         namespace: String,
         #[serde(rename = "macro")]

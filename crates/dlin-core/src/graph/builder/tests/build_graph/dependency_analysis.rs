@@ -1451,7 +1451,13 @@ dispatch:
         );
         if resolves {
             assert!(has_edge(graph, "model.upstream", "model.root_default"));
-            assert_eq!(analysis(graph, "model.root_default"), complete());
+            let result = analysis(graph, "model.root_default");
+            assert_eq!(result["status"], "partial");
+            let reasons = result["unresolved"].as_array().unwrap();
+            assert_eq!(reasons.len(), 1, "{result}");
+            assert_eq!(reasons[0]["type"], "bundled_macro");
+            assert_eq!(reasons[0]["namespace"], "dbt");
+            assert_eq!(reasons[0]["macro"], "type_timestamp");
         }
         for model in [
             "root_default",

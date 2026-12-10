@@ -156,7 +156,8 @@ NAMESPACE (repeatable). It sets policy in the report; it does not change
 exploration or proves_no_impact.
 CODE is one of: bundled_macro, package_macro_unavailable,
 package_not_installed, unsupported_dispatch, unsupported_macro_namespace.
-bundled_macro has the namespace dbt.
+bundled_macro always has namespace dbt. It covers reliance on the bundled
+macros of a fixed dbt Fusion revision, including absent registrations.
 NAMESPACE is the name written in the call, not the package that owns the
 selected macro. A missing package of the project is not accepted, even
 when its name matches a package_not_installed rule."

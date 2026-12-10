@@ -24,6 +24,11 @@ pub(super) enum NamespaceFailure {
     Unavailable(PackageMacroFailure),
 }
 
+pub(super) struct DispatchResolution {
+    pub(super) callee: AValue,
+    pub(super) assumes_bundled_absence: bool,
+}
+
 /// The macros defined in the project's macro files.
 #[derive(Debug, Default)]
 pub(crate) struct MacroLibrary {
@@ -179,7 +184,7 @@ impl MacroLibrary {
                 .is_some_and(|r| r.root_namespace == namespace)
     }
 
-    pub(super) fn dispatch(&self, name: &str, namespace: &str) -> Option<AValue> {
+    pub(super) fn dispatch(&self, name: &str, namespace: &str) -> Option<DispatchResolution> {
         if name.is_empty() || name.contains('.') {
             return None;
         }
@@ -202,7 +207,12 @@ impl MacroLibrary {
         {
             &defaults[..]
         } else {
-            return self.dispatch_unqualified_default(root, name, namespace);
+            return self
+                .dispatch_unqualified_default(root, name, namespace)
+                .map(|callee| DispatchResolution {
+                    callee,
+                    assumes_bundled_absence: true,
+                });
         };
         let default_name = format!("default__{name}");
         let search_order = order
@@ -219,9 +229,10 @@ impl MacroLibrary {
             if package == "dbt" {
                 // Every bundled implementation of a catalog entry is
                 // audited, so whichever an adapter selects is known.
-                return self
-                    .bundled(name)
-                    .map(|name| AValue::Builtin(Builtin::DbtMacroImplementation(name)));
+                return self.bundled(name).map(|name| DispatchResolution {
+                    callee: AValue::Builtin(Builtin::DbtMacroImplementation(name)),
+                    assumes_bundled_absence: false,
+                });
             }
             let library = if self.is_root(package) {
                 self
@@ -236,7 +247,10 @@ impl MacroLibrary {
                 return None;
             }
             if let Some(callee) = library.proven_macro(&default_name).ok()? {
-                return Some(callee);
+                return Some(DispatchResolution {
+                    callee,
+                    assumes_bundled_absence: false,
+                });
             }
         }
         None
