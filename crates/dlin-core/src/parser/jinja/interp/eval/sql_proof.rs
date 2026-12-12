@@ -73,12 +73,8 @@ impl Interp<'_> {
             let result = trial.eval(&mut snapshot, expr);
             self.proof_steps = trial.steps;
             if !matches!(result, Ok(AValue::SqlFragment { dispatch: true }))
-                || trial.rec.refs.iter().any(|r| !self.rec.refs.contains(r))
-                || trial
-                    .rec
-                    .sources
-                    .iter()
-                    .any(|s| !self.rec.sources.contains(s))
+                || !trial.rec.refs.is_subset(&self.rec.refs)
+                || !trial.rec.sources.is_subset(&self.rec.sources)
                 || trial
                     .rec
                     .reasons

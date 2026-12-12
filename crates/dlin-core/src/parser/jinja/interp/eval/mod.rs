@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use indexmap::IndexSet;
 use minijinja::value::{Value, ValueKind};
 
 use super::ir::{Arg, BinOp, Call, Expr, ExprKind, SourceId, Span, Stmt, Target, UnaryOp};
@@ -58,7 +59,7 @@ pub(crate) enum Signal {
 type Ev<T> = Result<T, Signal>;
 
 /// What happened to a ref or source call, for comparing extractors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum DecisionOutcome {
     /// Recorded as a dependency. `conditional` when under an unknown
     /// condition.
@@ -69,7 +70,7 @@ pub(crate) enum DecisionOutcome {
     SkippedKnownFalse,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Decision {
     pub(crate) function: DependencyFunction,
     pub(crate) reference: Option<RefCall>,
@@ -83,30 +84,31 @@ pub(crate) struct Decision {
 /// What an extraction recorded.
 #[derive(Debug, Default)]
 pub(crate) struct Recorder {
-    pub(crate) refs: Vec<RefCall>,
+    /// In the order first called.
+    pub(crate) refs: IndexSet<RefCall>,
     /// Where each of `refs` was first called, by index.
     pub(crate) ref_sites: Vec<ExtractionSite>,
-    pub(crate) sources: Vec<SourceCall>,
+    /// In the order first called.
+    pub(crate) sources: IndexSet<SourceCall>,
     /// Where each of `sources` was first called, by index.
     pub(crate) source_sites: Vec<ExtractionSite>,
     pub(crate) config: SqlConfig,
     pub(crate) reasons: BTreeSet<Reason>,
-    pub(crate) decisions: Vec<Decision>,
+    /// In the order first made. The two passes make the same ones again.
+    pub(crate) decisions: IndexSet<Decision>,
     /// Whether `materialized` was set to a value that is not known.
     pub(crate) materialized_unknown: bool,
 }
 
 impl Recorder {
     fn add_ref(&mut self, call: RefCall, at: ExtractionSite) {
-        if !self.refs.contains(&call) {
-            self.refs.push(call);
+        if self.refs.insert(call) {
             self.ref_sites.push(at);
         }
     }
 
     fn add_source(&mut self, call: SourceCall, at: ExtractionSite) {
-        if !self.sources.contains(&call) {
-            self.sources.push(call);
+        if self.sources.insert(call) {
             self.source_sites.push(at);
         }
     }

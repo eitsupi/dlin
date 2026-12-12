@@ -53,7 +53,7 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        self.rec.decisions.push(Decision {
+        self.rec.decisions.insert(Decision {
             function,
             reference: None,
             source: None,
@@ -586,7 +586,7 @@ impl<'a> Interp<'a> {
         if let Some(s) = &source {
             self.rec.add_source(s.clone(), at);
         }
-        self.rec.decisions.push(Decision {
+        self.rec.decisions.insert(Decision {
             function,
             reference,
             source,

@@ -614,7 +614,7 @@ impl<'a> Interp<'a> {
         let mut found = StaticCalls::default();
         found.scan_stmts(stmts);
         for call in found.refs {
-            self.rec.decisions.push(Decision {
+            self.rec.decisions.insert(Decision {
                 function: DependencyFunction::Ref,
                 literals: vec![call.name.clone()],
                 reference: Some(call),
@@ -624,7 +624,7 @@ impl<'a> Interp<'a> {
             });
         }
         for call in found.sources {
-            self.rec.decisions.push(Decision {
+            self.rec.decisions.insert(Decision {
                 function: DependencyFunction::Source,
                 literals: vec![call.source_name.clone(), call.table_name.clone()],
                 reference: None,
