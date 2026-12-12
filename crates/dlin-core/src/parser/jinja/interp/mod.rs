@@ -56,11 +56,30 @@ pub(crate) fn extract_dependencies(
     library: &MacroLibrary,
     vars: &HashMap<String, serde_json::Value>,
 ) -> DependencyExtraction {
+    extract(sql, library, vars, false)
+}
+
+/// The caller identifies a model whose outer output is SQL.
+pub(crate) fn extract_model_dependencies(
+    sql: &str,
+    library: &MacroLibrary,
+    vars: &HashMap<String, serde_json::Value>,
+) -> DependencyExtraction {
+    extract(sql, library, vars, true)
+}
+
+fn extract(
+    sql: &str,
+    library: &MacroLibrary,
+    vars: &HashMap<String, serde_json::Value>,
+    sql_model: bool,
+) -> DependencyExtraction {
     let template = match convert::parse_template(sql, SourceId::Template) {
         Ok(template) => template,
         Err(failure) => return recover(sql, failure.line),
     };
     let mut interp = Interp::new(library, sql, vars);
+    interp.sql_model = sql_model;
     // dbt renders `is_incremental()` as false while parsing; both branches
     // are followed so that incremental-only dependencies are kept.
     for incremental in [false, true] {

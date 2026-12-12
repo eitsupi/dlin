@@ -15,7 +15,7 @@ impl<'a> Interp<'a> {
         );
         match self.exec_block(state, body) {
             Ok(_) | Err(Signal::Abort) | Err(Signal::Return(_)) => Ok(()),
-            Err(Signal::Budget) => Err(Signal::Budget),
+            Err(signal @ (Signal::Budget | Signal::ProofRejected)) => Err(signal),
         }
     }
 
@@ -46,15 +46,22 @@ impl<'a> Interp<'a> {
                 ..Flow::default()
             }),
             Err(Signal::Abort) => Ok(Flow::default()),
-            Err(Signal::Budget) => Err(Signal::Budget),
+            Err(signal @ (Signal::Budget | Signal::ProofRejected)) => Err(signal),
         }
     }
 
     /// Execute one statement. `Ok(None)` continues with `st`.
     pub(super) fn exec_stmt_inner(&mut self, st: &mut State, stmt: &Stmt) -> Ev<Option<Flow>> {
+        if self.proof.is_some() && !Self::proof_statement(stmt) {
+            return Err(Signal::ProofRejected);
+        }
         match stmt {
             Stmt::Emit(expr) => {
-                let value = self.eval(st, expr)?;
+                let value = if self.sql_model && matches!(st.out, Output::Discard) {
+                    self.eval_sql_emit(st, expr)?
+                } else {
+                    self.eval(st, expr)?
+                };
                 self.emit(st, &value, expr.span)?;
             }
             Stmt::Raw(text) => self.append_output(st, text, None)?,
@@ -231,6 +238,9 @@ impl<'a> Interp<'a> {
         a: &[Stmt],
         b: &[Stmt],
     ) -> Ev<Flow> {
+        if self.proof.is_some() {
+            return Err(Signal::ProofRejected);
+        }
         let original = state.path.clone();
         let mut left = state.clone();
         left.path = left.path.union(causes);
@@ -323,6 +333,7 @@ impl<'a> Interp<'a> {
         };
         match items {
             Ok(items) => self.exec_known_loop(st, target, items, filter, body, else_body),
+            Err(_) if self.proof.is_some() => Err(Signal::ProofRejected),
             Err(causes) => {
                 self.exec_unknown_loop(st, target, &causes, filter, body, else_body, span)
             }
@@ -561,6 +572,15 @@ impl<'a> Interp<'a> {
         if matches!(st.out, Output::Discard) {
             return Ok(());
         }
+        if self.proof.is_some()
+            && let AValue::SqlFragment { dispatch } = value
+        {
+            if !self.var_frames.is_empty() {
+                return Err(Signal::ProofRejected);
+            }
+            st.out.push_fragment(*dispatch);
+            return Ok(());
+        }
         match self.freeze(st, value, span) {
             Ok(value) => {
                 if let Some(text) = value.as_str() {
@@ -569,6 +589,7 @@ impl<'a> Interp<'a> {
                     self.append_output(st, &known::render(&value), Some(span))?;
                 }
             }
+            Err(_) if self.proof.is_some() => return Err(Signal::ProofRejected),
             Err(causes) => st.out.push_unknown(&causes),
         }
         Ok(())

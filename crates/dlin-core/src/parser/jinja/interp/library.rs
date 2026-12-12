@@ -261,21 +261,51 @@ impl MacroLibrary {
 
     pub(super) fn dispatch(&self, name: &str, namespace: &str) -> Option<DispatchResolution> {
         let (root, search) = self.dispatch_search(name, namespace)?;
-        let mut candidates = self.dispatch_candidates(root, name, &search);
-        let (_, first) = candidates.next()?;
+        let known = self.internal_inventory_known(root);
+        let mut candidates = dispatch_adapters()
+            .iter()
+            .map(|adapter| self.dispatch_for_adapter(root, name, &search, adapter, known));
+        let first = candidates.next()?;
         let first = first.ok()??;
         let mut assumes_bundled_absence = first.assumes_bundled_absence();
-        for (_, outcome) in candidates {
+        for outcome in candidates {
             let candidate = outcome.ok()??;
             if !first.equivalent_to(&candidate) {
                 return None;
             }
             assumes_bundled_absence |= candidate.assumes_bundled_absence();
         }
-        assumes_bundled_absence |= self.check_unknown_adapter(root, name, &search, &first)?;
+        assumes_bundled_absence |= self
+            .unknown_adapter(root, name, &search, Some(&first))?
+            .assumes_bundled_absence;
         Some(DispatchResolution {
             callee: first.into_value()?,
             assumes_bundled_absence,
+        })
+    }
+
+    pub(super) fn dispatch_on(
+        &self,
+        adapter: Option<&DispatchAdapter>,
+        name: &str,
+        namespace: &str,
+    ) -> Option<DispatchResolution> {
+        let (root, search) = self.dispatch_search(name, namespace)?;
+        let Some(adapter) = adapter else {
+            return self.unknown_adapter(root, name, &search, None);
+        };
+        let candidate = self
+            .dispatch_for_adapter(
+                root,
+                name,
+                &search,
+                adapter,
+                self.internal_inventory_known(root),
+            )
+            .ok()??;
+        Some(DispatchResolution {
+            assumes_bundled_absence: candidate.assumes_bundled_absence(),
+            callee: candidate.into_value()?,
         })
     }
 
@@ -311,35 +341,24 @@ impl MacroLibrary {
         Some((root, search))
     }
 
-    fn dispatch_candidates<'a>(
-        &'a self,
-        root: &'a str,
-        name: &'a str,
-        search: &'a DispatchSearch<'a>,
-    ) -> impl Iterator<Item = (&'static str, DispatchOutcome<'a>)> + 'a {
-        let internal_inventory_known = !is_dispatch_internal_package(root)
+    fn internal_inventory_known(&self, root: &str) -> bool {
+        !is_dispatch_internal_package(root)
             && !self
                 .packages
                 .keys()
-                .any(|package| is_dispatch_internal_package(package));
-        dispatch_adapters().iter().map(move |adapter| {
-            (
-                adapter.name,
-                self.dispatch_for_adapter(root, name, search, adapter, internal_inventory_known),
-            )
-        })
+                .any(|package| is_dispatch_internal_package(package))
     }
 
     /// With an unknown adapter, any registered project prefix may win.
     /// A default in the first applicable package terminates the qualified
     /// search and is also the fallback for a prefix with no implementation.
-    fn check_unknown_adapter(
+    fn unknown_adapter(
         &self,
         root: &str,
         name: &str,
         search: &DispatchSearch<'_>,
-        first: &DispatchCandidate<'_>,
-    ) -> Option<bool> {
+        first: Option<&DispatchCandidate<'_>>,
+    ) -> Option<DispatchResolution> {
         let unqualified = [root];
         let (packages, mut assumes_bundled_absence) = match search {
             DispatchSearch::Qualified(packages) => (packages.as_slice(), false),
@@ -351,7 +370,13 @@ impl MacroLibrary {
                 if let Some(audited) = self.bundled(name) {
                     // The existing effect model marks an audited bundled call
                     // partial. It does not equate a project implementation to it.
-                    return (first.audited_macro() == Some(audited)).then_some(true);
+                    if first.is_some_and(|c| c.audited_macro() != Some(audited)) {
+                        return None;
+                    }
+                    return Some(DispatchResolution {
+                        callee: AValue::Builtin(Builtin::DbtMacroImplementation(audited)),
+                        assumes_bundled_absence: true,
+                    });
                 }
                 if !self.package_namespaces_complete {
                     return None;
@@ -363,17 +388,24 @@ impl MacroLibrary {
             if library.inventory_incomplete {
                 return None;
             }
-            let implementations = library.macros.keys().filter(|registered| {
+            let implementations = library.macros.keys().filter_map(|registered| {
                 registered
                     .strip_suffix(name)
                     .and_then(|prefix| prefix.strip_suffix("__"))
-                    .is_some_and(|prefix| !prefix.is_empty() && prefix != "default")
+                    .filter(|prefix| !prefix.is_empty() && *prefix != "default")
+                    .map(|prefix| (registered, prefix))
             });
-            for registered in implementations {
+            for (registered, prefix) in implementations {
                 let candidate = library
                     .project_candidate(package, registered, assumes_bundled_absence)
                     .ok()??;
-                if !first.equivalent_to(&candidate) {
+                // During replay the known prefixes have their own trials.
+                // Reject additional prefixes whose effects were not checked.
+                if let Some(first) = first {
+                    if !first.equivalent_to(&candidate) {
+                        return None;
+                    }
+                } else if !dispatch_adapters().iter().any(|a| prefix == a.name) {
                     return None;
                 }
             }
@@ -381,9 +413,13 @@ impl MacroLibrary {
                 .project_candidate(package, &default_name, assumes_bundled_absence)
                 .ok()?
             {
-                return first
-                    .equivalent_to(&default)
-                    .then_some(assumes_bundled_absence);
+                if first.is_some_and(|c| !c.equivalent_to(&default)) {
+                    return None;
+                }
+                return Some(DispatchResolution {
+                    callee: default.into_value()?,
+                    assumes_bundled_absence,
+                });
             }
         }
         None

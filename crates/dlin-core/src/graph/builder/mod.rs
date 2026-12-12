@@ -417,7 +417,9 @@ fn process_model_files(
             ModelExtraction {
                 sql_path: sql_path.clone(),
                 model_name: file_stem_str(sql_path),
-                extraction: sql_content.map(|content| extract_sql(content, library, vars)),
+                extraction: sql_content.map(|content| {
+                    crate::parser::jinja::interp::extract_model_dependencies(content, library, vars)
+                }),
                 columns: sql_content.map(extract_select_columns).unwrap_or_default(),
             }
         })

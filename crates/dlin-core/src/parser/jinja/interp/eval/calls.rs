@@ -74,6 +74,9 @@ impl<'a> Interp<'a> {
                             );
                             return Ok(AValue::Unknown(causes.clone()));
                         }
+                        if self.proof.is_some() {
+                            return Err(Signal::ProofRejected);
+                        }
                         return Ok(self.method(st, receiver, name, args, kwargs, span));
                     }
                 }
@@ -115,6 +118,9 @@ impl<'a> Interp<'a> {
         let mut positional = Vec::new();
         let mut keyword = Vec::new();
         for arg in args {
+            if self.proof.is_some() && matches!(arg, Arg::PosSplat(_) | Arg::KwSplat(_)) {
+                return Err(Signal::ProofRejected);
+            }
             match arg {
                 Arg::Pos(e) => positional.push(self.eval(st, e)?),
                 Arg::Kw(name, e) => keyword.push((name.clone(), self.eval(st, e)?)),
@@ -179,6 +185,29 @@ impl<'a> Interp<'a> {
         call: &Call,
     ) -> Ev<AValue> {
         let span = call.span;
+        if let Some(proof) = &mut self.proof {
+            if caller.is_some() {
+                return Err(Signal::ProofRejected);
+            }
+            if let AValue::ProofDispatch(target) = callee {
+                proof.candidate_depth += 1;
+                let result = self.call_value(st, *target, args, kwargs, None, call);
+                self.proof
+                    .as_mut()
+                    .expect("active dispatch proof")
+                    .candidate_depth -= 1;
+                return match result? {
+                    AValue::SqlFragment { .. } => Ok(AValue::SqlFragment { dispatch: true }),
+                    AValue::Known(value) if value.as_str().is_some() => {
+                        Ok(AValue::SqlFragment { dispatch: true })
+                    }
+                    _ => Err(Signal::ProofRejected),
+                };
+            }
+            if !matches!(callee, AValue::Macro(_) | AValue::Builtin(_)) {
+                return Err(Signal::ProofRejected);
+            }
+        }
         if caller.is_some() {
             let unsupported = match &callee {
                 AValue::Macro(target) if target.dispatch_assumptions.is_some() => Some(format!(
@@ -199,7 +228,14 @@ impl<'a> Interp<'a> {
         }
         match callee {
             AValue::Macro(def) => self.invoke(st, def, args, kwargs, caller, span),
-            AValue::Builtin(builtin) => self.builtin(st, builtin, args, kwargs, call),
+            AValue::Builtin(builtin) => {
+                let value = self.builtin(st, builtin, args, kwargs, call)?;
+                if self.proof.is_some() && matches!(value, AValue::Relation) {
+                    Ok(AValue::SqlFragment { dispatch: false })
+                } else {
+                    Ok(value)
+                }
+            }
             AValue::Unknown(causes) => {
                 // The callee is chosen by an unknown value.
                 let hides_call = causes.iter().all(|reason| {
@@ -240,11 +276,14 @@ impl<'a> Interp<'a> {
                 }
                 Ok(AValue::Unknown(self.context_causes(&object, span)))
             }
-            AValue::Known(_) | AValue::Heap(_) | AValue::Relation | AValue::MacroNamespace(_) => {
-                Ok(AValue::Unknown(
-                    self.unsupported("calling a non-callable value", span),
-                ))
-            }
+            AValue::Known(_)
+            | AValue::Heap(_)
+            | AValue::Relation
+            | AValue::MacroNamespace(_)
+            | AValue::SqlFragment { .. }
+            | AValue::ProofDispatch(_) => Ok(AValue::Unknown(
+                self.unsupported("calling a non-callable value", span),
+            )),
         }
     }
 
@@ -296,6 +335,12 @@ impl<'a> Interp<'a> {
             self.rec.add_causes(assumptions);
         }
         let def = &target.def;
+        if self.proof.is_some()
+            && (!matches!(target.closure, Closure::Project)
+                || !Self::proof_arguments(def, &args, &kwargs))
+        {
+            return Err(Signal::ProofRejected);
+        }
         let base = match &target.closure {
             Closure::Project => Scope::new(),
             Closure::TemplateRoot => def

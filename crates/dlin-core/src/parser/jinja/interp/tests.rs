@@ -2389,3 +2389,209 @@ fn dispatch_needs_complete_package_namespaces_to_skip_dbt() {
     assert_eq!(ref_names(&called), ["upstream"]);
     assert_eq!(codes(&called), ["bundled_macro"]);
 }
+
+#[test]
+fn model_sql_dispatch_proves_timezone_with_var_and_delegated_implementations() {
+    let mut macros = library(&[]).with_resolution(&root_macro_resolution(), false);
+    let date = library(&[r#"
+{% macro convert(column, tz=none) %}
+  {% set tz = var('dbt_date:time_zone') if not tz else tz %}
+  {{ adapter.dispatch('convert', 'dbt_date')(column, tz) }}
+{% endmacro %}
+{% macro default__convert(column, tz) %}
+  timezone('{{ tz }}', cast({{ column }} as {{ dbt.type_timestamp() }}))
+{% endmacro %}
+{% macro bigquery__convert(column, tz) %}timestamp(datetime({{ column }}, '{{ tz }}')){% endmacro %}
+{% macro postgres__convert(column, tz) %}time_zone({{ column }}, '{{ tz }}'){% endmacro %}
+{% macro redshift__convert(column, tz) %}{{ return(dbt_date.default__convert(column, tz)) }}{% endmacro %}
+{% macro duckdb__convert(column, tz) %}{{ return(dbt_date.postgres__convert(column, tz)) }}{% endmacro %}
+"#]);
+    macros.packages.insert(
+        "dbt_date".to_owned(),
+        PackageLibrary::Installed(Box::new(date)),
+    );
+    let vars = HashMap::from([(
+        "dbt_date:time_zone".to_owned(),
+        serde_json::json!(r#"{{ 'UTC' }}"#),
+    )]);
+    for model in [
+        r#"select {{ dbt_date.convert('created_at') }}"#,
+        r#"select {{ dbt_date.convert('cast(created_at as ' ~ dbt.type_timestamp() ~ ')', 'UTC') }}"#,
+    ] {
+        let result = extract_model_dependencies(model, &macros, &vars);
+        assert_eq!(codes(&result), ["bundled_macro"], "{:?}", result.reasons);
+        assert_eq!(
+            result
+                .reasons
+                .iter()
+                .filter(|r| matches!(r, DependencyReason::BundledMacro { at, .. }
+                if at.expr.as_deref().is_some_and(|text| text.starts_with("dbt_date.convert("))))
+                .count(),
+            1
+        );
+    }
+
+    for var in [
+        None,
+        Some(r#"{{ var('dbt_date:time_zone') }}"#),
+        Some(r#"{{ ref('from_var') }}"#),
+        Some(r#"{{ config(materialized='table') }}UTC"#),
+        Some(r#"{{ broken( }}"#),
+    ] {
+        let vars = var
+            .map(|text| ("dbt_date:time_zone".to_owned(), serde_json::json!(text)))
+            .into_iter()
+            .collect();
+        let result =
+            extract_model_dependencies(r#"{{ dbt_date.convert('created_at') }}"#, &macros, &vars);
+        assert!(
+            codes(&result).contains(&"unsupported_dispatch"),
+            "{var:?}: {:?}",
+            result.reasons
+        );
+        let result = extract_model_dependencies(
+            r#"{{ dbt_date.convert('created_at', 'UTC') }}"#,
+            &macros,
+            &vars,
+        );
+        assert_eq!(
+            codes(&result),
+            ["bundled_macro"],
+            "{var:?}: {:?}",
+            result.reasons
+        );
+    }
+}
+
+#[test]
+fn model_sql_dispatch_keeps_argument_edges_and_requires_an_output_sink() {
+    let macros = library(&[r#"
+{% macro default__aggregate(field) %}sum({{ field }}){% endmacro %}
+{% macro bigquery__aggregate(field) %}max({{ field }}){% endmacro %}
+{% macro aggregate(field) %}{{ return(adapter.dispatch('aggregate', 'root')(field)) }}{% endmacro %}
+"#])
+    .with_resolution(&root_macro_resolution(), false);
+    let vars = HashMap::new();
+    let sql = r#"select {{ aggregate(ref('upstream')) }}"#;
+    let result = extract_model_dependencies(sql, &macros, &vars);
+    assert_eq!(ref_names(&result), ["upstream"]);
+    assert!(result.reasons.is_empty(), "{:?}", result.reasons);
+    assert_eq!(
+        codes(&extract_dependencies(sql, &macros, &vars)),
+        ["unsupported_dispatch"]
+    );
+
+    for sql in [
+        r#"{% set result = aggregate('id') %}{% if result %}{{ ref('upstream') }}{% endif %}"#,
+        r#"{% set result %}{{ aggregate('id') }}{% endset %}{{ ref(result) }}"#,
+        r#"{{ ref(aggregate('id')) }}"#,
+        r#"{{ aggregate('id') if aggregate('id') else 'none' }}"#,
+        r#"{{ aggregate('id')|length }}"#,
+        r#"{{ config(materialized=aggregate('id')) }}"#,
+        r#"{% call aggregate('id') %}{{ ref('upstream') }}{% endcall %}"#,
+        r#"{{ var('missing', "{{ aggregate('id') }}") }}"#,
+        r#"{{ aggregate(target.name) }}"#,
+        r#"{% set earlier = aggregate('ignored') %}{{ aggregate('id') }}"#,
+    ] {
+        let result = extract_model_dependencies(sql, &macros, &vars);
+        assert!(
+            codes(&result).contains(&"unsupported_dispatch"),
+            "{sql}: {:?}",
+            result.reasons
+        );
+    }
+}
+
+#[test]
+fn model_sql_dispatch_rejects_candidate_effects_and_failed_paths() {
+    let model = r#"{{ adapter.dispatch('choose', 'root')(ref('argument')) }}"#;
+    for (default, candidate) in [
+        (r#"{{ column }}"#, r#"{{ helper() }}"#),
+        (
+            r#"{{ column }}"#,
+            r#"{{ config(materialized='view') }}{{ column }}"#,
+        ),
+        (r#"{{ column }}"#, r#"{{ raise_compiler_error('stop') }}"#),
+        (
+            r#"{{ column }}"#,
+            r#"{% if target.name == 'prod' %}{{ column }}{% endif %}"#,
+        ),
+        (
+            r#"{{ column }}"#,
+            r#"{% set column.field = 'changed' %}{{ column }}"#,
+        ),
+        (r#"{{ column }}"#, r#"{{ unknown_callable(column) }}"#),
+        (
+            r#"{{ column }}"#,
+            r#"{{ adapter.dispatch('absent', 'root')(column) }}"#,
+        ),
+        (r#"{{ column }}"#, r#"{{ return(10) }}"#),
+    ] {
+        let definitions = format!(
+            r#"
+{{% macro default__choose(column) %}}{default}{{% endmacro %}}
+{{% macro bigquery__choose(column) %}}{candidate}{{% endmacro %}}
+{{% macro helper() %}}{{{{ source('raw', 'events') }}}}{{% endmacro %}}
+"#
+        );
+        let macros = library(&[&definitions]).with_resolution(&root_macro_resolution(), false);
+        let result = extract_model_dependencies(model, &macros, &HashMap::new());
+        assert_eq!(ref_names(&result), ["argument"], "{candidate}");
+        assert!(result.sources.is_empty(), "{candidate}");
+        assert!(
+            codes(&result).contains(&"unsupported_dispatch"),
+            "{candidate}"
+        );
+    }
+}
+
+#[test]
+fn sql_proof_requires_a_safe_fallback_and_covers_unlisted_prefixes() {
+    let sql = r#"{{ adapter.dispatch('choose', 'root')() }}"#;
+    let overrides = super::builtin_macros::dispatch_adapters()
+        .iter()
+        .map(|adapter| {
+            format!(
+                "{{% macro {}__choose() %}}{}{{% endmacro %}}",
+                adapter.name, adapter.name
+            )
+        })
+        .collect::<String>();
+    for (extra, expected) in [
+        ("", vec!["unsupported_dispatch"]),
+        (
+            "{% macro default__choose() %}{{ ref('hidden') }}{% endmacro %}",
+            vec!["unsupported_dispatch"],
+        ),
+        (
+            "{% macro default__choose() %}ok{% endmacro %}{% macro sqlite__choose() %}{{ ref('hidden') }}{% endmacro %}",
+            vec!["unsupported_dispatch"],
+        ),
+        ("{% macro default__choose() %}ok{% endmacro %}", vec![]),
+    ] {
+        let macros = library(&[&overrides, extra]).with_resolution(&root_macro_resolution(), false);
+        let result = extract_model_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(codes(&result), expected, "{extra}");
+        assert!(result.refs.is_empty());
+    }
+}
+
+#[test]
+fn sql_proof_keeps_bundled_absence_and_rejects_aborting_defaults() {
+    let sql = r#"{{ adapter.dispatch('choose', 'other')() }}"#;
+    for (params, expected) in [
+        ("", "bundled_macro"),
+        (
+            "x=exceptions.raise_compiler_error('stop')",
+            "unsupported_dispatch",
+        ),
+    ] {
+        let definitions = format!(
+            "{{% macro default__choose({params}) %}}sum(id){{% endmacro %}}{{% macro bigquery__choose() %}}max(id){{% endmacro %}}"
+        );
+        let mut macros = library(&[&definitions]).with_resolution(&root_macro_resolution(), false);
+        macros.package_namespaces_complete = true;
+        let result = extract_model_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(codes(&result), [expected]);
+    }
+}

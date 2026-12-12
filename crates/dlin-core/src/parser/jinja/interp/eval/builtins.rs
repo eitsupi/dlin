@@ -92,6 +92,9 @@ impl<'a> Interp<'a> {
         call: &Call,
     ) -> Ev<AValue> {
         let span = call.span;
+        if self.proof.is_some() && !self.proof_builtin(builtin, &args, &kwargs) {
+            return Err(Signal::ProofRejected);
+        }
         let kwarg = |name: &str| {
             kwargs
                 .iter()
@@ -465,6 +468,18 @@ impl<'a> Interp<'a> {
                     .into_iter()
                     .chain(kwargs.into_iter().map(|(_, value)| value))
                     .collect();
+                if self.proof.is_some() {
+                    if values.iter().any(|value| {
+                        !matches!(value, AValue::SqlFragment { .. })
+                            && self.freeze(st, value, span).is_err()
+                    }) {
+                        return Err(Signal::ProofRejected);
+                    }
+                    let dispatch = values
+                        .iter()
+                        .any(|value| matches!(value, AValue::SqlFragment { dispatch: true }));
+                    return Ok(AValue::SqlFragment { dispatch });
+                }
                 let own = self.runtime(
                     RuntimeValueSource::ContextObject,
                     Some(format!("dbt.{name}")),
@@ -481,17 +496,31 @@ impl<'a> Interp<'a> {
     }
 
     fn resolve_dispatch(&mut self, name: &str, namespace: &str, span: Span) -> Option<AValue> {
-        let resolution = self.library.dispatch(name, namespace)?;
+        let resolution = match &self.proof {
+            Some(proof) => self.library.dispatch_on(proof.adapter, name, namespace)?,
+            None => self.library.dispatch(name, namespace)?,
+        };
         let mut callee = resolution.callee;
         if resolution.assumes_bundled_absence
             && let AValue::Macro(target) = &mut callee
         {
             target.dispatch_assumptions = Some(self.bundled_macro_cause(name, span));
         }
-        Some(callee)
+        // The audited dbt wrappers can also dispatch to project overrides.
+        // Check those implementations under the same restrictions as explicit dispatch.
+        Some(if self.proof.is_some() {
+            AValue::ProofDispatch(Box::new(callee))
+        } else {
+            callee
+        })
     }
 
     fn bundled_macro_cause(&self, name: &str, span: Span) -> Causes {
+        let span = self
+            .proof
+            .as_ref()
+            .filter(|p| p.candidate_depth != 0)
+            .map_or(span, |p| p.emit_span);
         Causes::one(DependencyReason::BundledMacro {
             namespace: "dbt".to_owned(),
             macro_name: name.to_owned(),
