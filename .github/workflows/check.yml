@@ -42,6 +42,13 @@ jobs:
             --all \
             --check
 
+  catalog-check-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test the builtin macro catalog check
+        run: python3 -m unittest discover -s crates/dlin-core/scripts
+
   cargo-clippy:
     strategy:
       fail-fast: false

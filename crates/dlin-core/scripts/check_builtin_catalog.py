@@ -126,9 +126,15 @@ def bundled(checkout):
 Entry = collections.namedtuple("Entry", "params audited internal reviewed")
 
 
-def catalog():
-    """The bundled packages, and each entry by name."""
-    source = CATALOG.read_text()
+def catalog(source=None):
+    """The bundled packages, and each entry by name.
+
+    The catalog is read with regular expressions, which skip an entry or a
+    reviewed row whose layout they do not expect, such as one with a comment
+    between its fields. So the entries and reviewed rows are also counted
+    more loosely, and a mismatch fails."""
+    if source is None:
+        source = CATALOG.read_text()
     packages_block = re.search(r"BUNDLED_PACKAGES: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
     packages = set(re.findall(r'"(\w+)"', packages_block.group(1)))
     entries = {}
@@ -154,6 +160,13 @@ def catalog():
             set(re.findall(r'\("(\w+)", "(\w+)"\)', internal)),
             rows,
         )
+    named = re.findall(r'^\s*name: "(\w+)",', source, re.MULTILINE)
+    if sorted(named) != sorted(entries):
+        missed = sorted(set(named) - set(entries))
+        raise SystemExit(f"cannot read the catalog entries {missed or named}")
+    reviewed_rows = len(re.findall(r"^\s*Reviewed \{", source, re.MULTILINE))
+    if reviewed_rows != sum(len(entry.reviewed) for entry in entries.values()):
+        raise SystemExit(f"cannot read every one of the {reviewed_rows} reviewed rows")
     return packages, entries
 
 

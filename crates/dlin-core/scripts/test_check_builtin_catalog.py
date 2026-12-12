@@ -130,5 +130,22 @@ class ReviewedCalls(unittest.TestCase):
         )
 
 
+class CatalogReading(unittest.TestCase):
+    def test_reads_every_entry_and_reviewed_row(self):
+        _, entries = check.catalog()
+        self.assertIn("split_part", entries)
+        self.assertTrue(entries["split_part"].reviewed)
+
+    def test_fails_on_an_entry_or_row_it_cannot_read(self):
+        source = check.CATALOG.read_text()
+        for old, new in (
+            ("        reviewed: &[\n            // Computes", "        // Reviewed.\n        reviewed: &[\n            // Computes"),
+            ("            Reviewed {\n                definition: (\"dbt_bigquery\"", "            Reviewed {\n                // BigQuery.\n                definition: (\"dbt_bigquery\""),
+        ):
+            self.assertIn(old, source)
+            with self.assertRaises(SystemExit):
+                check.catalog(source.replace(old, new, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
