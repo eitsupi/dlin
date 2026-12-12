@@ -365,7 +365,7 @@ impl<'a> Interp<'a> {
         // that pass it. An item whose filter result is unknown may or may
         // not be iterated.
         let mut passing: Vec<(AValue, Option<Causes>)> = Vec::new();
-        for (index, item) in items.iter().enumerate() {
+        for item in &items {
             let Some(filter) = filter else {
                 passing.push((item.clone(), None));
                 continue;
@@ -390,9 +390,10 @@ impl<'a> Interp<'a> {
                     filter.span,
                 );
             }
-            // The filter runs for an item only when it is reached, after the
-            // body ran for the items before it. Only the first one surely runs.
-            if index == 0 {
+            // The filter runs for an item only after the body ran for the
+            // items before it that passed, which may break or return. It
+            // surely runs while no item before it may have passed.
+            if passing.is_empty() {
                 st.accepted = probe.accepted.clone();
             }
             match self.truth(&probe, &value, filter.span) {

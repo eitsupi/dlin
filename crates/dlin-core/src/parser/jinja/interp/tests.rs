@@ -390,6 +390,16 @@ fn dependency_accepted_in_a_known_loop_filter_is_repeated() {
 }
 
 #[test]
+fn dependency_accepted_in_a_filter_after_rejected_items_is_repeated() {
+    let e = extract(
+        r#"{% for s in ['x', 'y'] if s == 'y' and ref('a') %}{% break %}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["a"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
 fn dependency_accepted_in_a_later_loop_filter_is_not_repeated() {
     // The body breaks before the filter runs for the second item.
     let e = extract(
