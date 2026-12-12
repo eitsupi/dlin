@@ -90,7 +90,7 @@ class ReviewedCalls(unittest.TestCase):
         )
         looping = {
             ("dbt", "default__split_part"): [
-                (PARAMS, "{{ dbt._split_part_negative(string_text) }}")
+                (PARAMS, "{{ dbt.default__split_part(string_text) }}")
             ],
         }
         self.assertIn(
@@ -99,6 +99,26 @@ class ReviewedCalls(unittest.TestCase):
                 "{{ dbt.default__split_part(string_text) }}",
                 ("Dbt", "default__split_part"),
                 definitions=looping,
+            ),
+        )
+
+    def test_direct_targets_call_no_macro_at_all(self):
+        unqualified = {
+            ("dbt", "default__split_part"): [(PARAMS, "{{ helper(string_text) }}")],
+        }
+        self.assertIsNotNone(
+            problem(
+                "{{ dbt.default__split_part(string_text) }}",
+                ("Dbt", "default__split_part"),
+                definitions=unqualified,
+            )
+        )
+        entry = reviewed(("Dbt", "_split_part_negative"))
+        entry.reviewed[("dbt", "_split_part_negative")] = (None, {("Undefined", "helper")})
+        self.assertIn(
+            "is reviewed",
+            check.terminal_problem(
+                "split_part", entry, ("dbt", "_split_part_negative"), "{{ string_text }}"
             ),
         )
 

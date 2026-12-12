@@ -280,8 +280,14 @@ def direct_targets(name, entry):
     return {("dbt", f"default__{name}")} | entry.internal
 
 
-def terminal_problem(body):
-    """Whether a definition called directly calls a macro itself."""
+def terminal_problem(name, entry, target, body):
+    """Whether a definition called directly does more than render its
+    parameters, or calls a macro."""
+    if target in entry.reviewed:
+        return "is reviewed, so it may call a macro"
+    problem = implementation_problem(name, entry.params, body)
+    if problem:
+        return problem
     for match in TAG.finditer(body):
         tag = match.group(1) if match.group(1) is not None else match.group(2)
         if re.search(r"\bdbt\.", tag):
@@ -305,7 +311,11 @@ def reviewed_problem(name, entry, key, body, definitions):
             if target not in direct_targets(name, entry):
                 return f"calls dbt.{callee}, which is not a default or internal definition"
             found = definitions.get(target, [])
-            problem = terminal_problem(found[0][1]) if len(found) == 1 else "is not defined once"
+            problem = (
+                terminal_problem(name, entry, target, found[0][1])
+                if len(found) == 1
+                else "is not defined once"
+            )
             if problem:
                 return f"dbt.{callee} {problem}"
         if kind == "Undefined" and any(defined == callee for _, defined in definitions):
