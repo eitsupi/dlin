@@ -248,23 +248,29 @@ impl<'a> Interp<'a> {
         right.path = right.path.union(causes);
         let fa = self.exec_block(left, a)?;
         let fb = self.exec_block(right, b)?;
-        // An exit reached on both sides no longer depends on the condition;
-        // an exit reached on one side only still does.
-        let both = [
-            fa.normal.is_some() && fb.normal.is_some(),
-            fa.brk.is_some() && fb.brk.is_some(),
-            fa.cont.is_some() && fb.cont.is_some(),
-            fa.ret.is_some() && fb.ret.is_some(),
-        ];
+        let (pa, pb) = (exit_paths(&fa), exit_paths(&fb));
+        // Each side that leaves only by one exit reaches it whatever the
+        // conditions inside. An exit that both sides reach only that way
+        // no longer depends on the condition. Otherwise it depends on the
+        // conditions of both sides, which merging would intersect.
+        let only = |paths: &[Option<Causes>; 4]| paths.iter().flatten().count() == 1;
+        let unconditional = only(&pa) && only(&pb);
         let mut flow = merge_flows(fa, fb, causes);
-        for (state, joined) in [
-            (flow.normal.as_mut(), both[0]),
-            (flow.brk.as_mut(), both[1]),
-            (flow.cont.as_mut(), both[2]),
-            (flow.ret.as_mut().map(|(state, _)| state), both[3]),
-        ] {
-            if let (Some(state), true) = (state, joined) {
-                state.path = original.clone();
+        for (index, state) in [
+            flow.normal.as_mut(),
+            flow.brk.as_mut(),
+            flow.cont.as_mut(),
+            flow.ret.as_mut().map(|(state, _)| state),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let (Some(state), Some(x), Some(y)) = (state, &pa[index], &pb[index]) {
+                state.path = if unconditional {
+                    original.clone()
+                } else {
+                    x.union(y)
+                };
             }
         }
         Ok(flow)
@@ -634,4 +640,14 @@ impl<'a> Interp<'a> {
             });
         }
     }
+}
+
+/// The paths of the normal, `break`, `continue` and `return` exits.
+fn exit_paths(flow: &Flow) -> [Option<Causes>; 4] {
+    [
+        flow.normal.as_ref().map(|state| state.path.clone()),
+        flow.brk.as_ref().map(|state| state.path.clone()),
+        flow.cont.as_ref().map(|state| state.path.clone()),
+        flow.ret.as_ref().map(|(state, _)| state.path.clone()),
+    ]
 }

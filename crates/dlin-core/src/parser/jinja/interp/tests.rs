@@ -463,6 +463,75 @@ fn macro_sees_what_its_caller_accepted() {
     assert!(e.reasons.is_empty(), "{:?}", e.reasons);
 }
 
+fn in_macro(body: &str) -> DependencyExtraction {
+    let def = format!("{{% macro m() %}}{body}{{% endmacro %}}");
+    extract_with("{{ m() }}", &[&def], &[])
+}
+
+#[test]
+fn return_on_one_side_keeps_the_conditions_after_the_branch() {
+    for body in [
+        r#"{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% endif %}{{ ref('x') }}"#,
+        r#"{% if target.name == 'a' %}{% else %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% endif %}{{ ref('x') }}"#,
+        r#"{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% else %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% endif %}{{ ref('x') }}"#,
+    ] {
+        let e = in_macro(body);
+        assert_eq!(ref_names(&e), vec!["x"], "{body}");
+        assert_eq!(
+            runtime_names(&e),
+            vec!["target.name", "target.schema"],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn sides_that_only_continue_do_not_keep_the_conditions() {
+    let e = in_macro(
+        r#"{% if target.name == 'a' %}{% if target.schema == 'b' %}{% set k = 1 %}{% endif %}{% else %}{% set k = 2 %}{% endif %}{{ ref('x') }}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["x"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn sides_that_only_return_do_not_keep_the_conditions() {
+    let e = extract_with(
+        "{{ ref(m()) }}",
+        &[
+            r#"{% macro m() %}{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ return('x') }}{% else %}{{ return('x') }}{% endif %}{% else %}{{ return('x') }}{% endif %}{% endmacro %}"#,
+        ],
+        &[],
+    );
+    assert_eq!(ref_names(&e), vec!["x"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn return_on_one_side_without_later_dependencies_is_not_a_reason() {
+    let e = in_macro(
+        r#"{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% endif %}select 1"#,
+    );
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn dependency_accepted_before_a_return_on_one_side_is_repeated() {
+    let e = in_macro(
+        r#"{{ ref('x') }}{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% endif %}{{ ref('x') }}"#,
+    );
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn break_on_one_side_keeps_the_conditions_in_the_loop() {
+    let e = extract(
+        r#"{% for i in [1, 2] %}{% if target.name == 'a' %}{% if target.schema == 'b' %}{% break %}{% endif %}{% endif %}{{ ref('x' ~ i) }}{% endfor %}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["x1", "x2"]);
+    assert_eq!(runtime_names(&e), vec!["target.name", "target.schema"]);
+}
+
 #[test]
 fn caller_does_not_see_what_a_macro_accepted() {
     let e = extract_with(
