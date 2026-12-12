@@ -55,6 +55,36 @@ pub(crate) struct BuiltinMacro {
     /// The audited definitions, as `(package, name)`: the wrapper and every
     /// `<prefix>__<name>` implementation. The check script reads these rows.
     pub(super) audited: &'static [(&'static str, &'static str)],
+    /// The audited definitions of `dbt` that implementations call directly,
+    /// as `dbt.<name>()`, and no dispatch selects.
+    pub(super) internal: &'static [(&'static str, &'static str)],
+    /// The audited implementations reviewed by hand, because they do more
+    /// than the check script accepts of the others.
+    pub(super) reviewed: &'static [Reviewed],
+}
+
+/// An implementation reviewed by hand: besides rendering its parameters,
+/// it computes with them, sets and returns local values, and makes the
+/// calls it declares. None of that reads a dependency.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Reviewed {
+    pub(super) definition: (&'static str, &'static str),
+    /// The SHA-256 digest of the body that was reviewed.
+    pub(super) digest: &'static str,
+    pub(super) calls: &'static [BundledCall],
+}
+
+/// A call made by a reviewed implementation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BundledCall {
+    /// `dbt.<name>()` of an audited or internal definition of the same
+    /// entry. dbt Fusion resolves it in the bundled `dbt` package, whatever
+    /// the project defines.
+    Dbt(&'static str),
+    /// An unqualified call of a name the revision defines nowhere, neither
+    /// as a bundled macro nor as a function. It resolves to a project macro
+    /// of that name if there is one, and fails otherwise.
+    Undefined(&'static str),
 }
 
 pub(crate) const CATALOG: &[BuiltinMacro] = &[
@@ -68,6 +98,8 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             ("dbt_fabricspark", "fabricspark__concat"),
             ("dbt_spark", "spark__concat"),
         ],
+        internal: &[],
+        reviewed: &[],
     },
     BuiltinMacro {
         name: "hash",
@@ -81,6 +113,8 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             ("dbt_exasol", "exasol__hash"),
             ("dbt_fabric", "fabric__hash"),
         ],
+        internal: &[],
+        reviewed: &[],
     },
     BuiltinMacro {
         name: "length",
@@ -91,6 +125,8 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             ("dbt_fabric", "fabric__length"),
             ("dbt_redshift", "redshift__length"),
         ],
+        internal: &[],
+        reviewed: &[],
     },
     BuiltinMacro {
         name: "position",
@@ -101,6 +137,8 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             ("dbt_bigquery", "bigquery__position"),
             ("dbt_fabric", "fabric__position"),
         ],
+        internal: &[],
+        reviewed: &[],
     },
     BuiltinMacro {
         name: "replace",
@@ -110,6 +148,8 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             ("dbt", "replace"),
             ("dbt_clickhouse", "clickhouse__replace"),
         ],
+        internal: &[],
+        reviewed: &[],
     },
     BuiltinMacro {
         name: "right",
@@ -120,11 +160,82 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             ("dbt_bigquery", "bigquery__right"),
             ("dbt_snowflake", "snowflake__right"),
         ],
+        internal: &[],
+        reviewed: &[],
+    },
+    BuiltinMacro {
+        name: "split_part",
+        params: &["string_text", "delimiter_text", "part_number"],
+        audited: &[
+            ("dbt", "default__split_part"),
+            ("dbt", "split_part"),
+            ("dbt_bigquery", "bigquery__split_part"),
+            ("dbt_clickhouse", "clickhouse__split_part"),
+            ("dbt_databricks", "databricks__split_part"),
+            ("dbt_duckdb", "duckdb__split_part"),
+            ("dbt_exasol", "exasol__split_part"),
+            ("dbt_fabric", "fabric__split_part"),
+            ("dbt_fabricspark", "fabricspark__split_part"),
+            ("dbt_postgres", "postgres__split_part"),
+            ("dbt_redshift", "redshift__split_part"),
+            ("dbt_spark", "spark__split_part"),
+        ],
+        internal: &[("dbt", "_split_part_negative")],
+        reviewed: &[
+            // Computes the index from the sign of part_number.
+            Reviewed {
+                definition: ("dbt_bigquery", "bigquery__split_part"),
+                digest: "e07aee2c854cdf92c88a9b932a8bf6a64f1bf22a1327b82497aad91ebf9c92a9",
+                calls: &[],
+            },
+            // Set blocks for the escaped delimiter and the result, which it
+            // returns.
+            Reviewed {
+                definition: ("dbt_databricks", "databricks__split_part"),
+                digest: "6a94edf4e96f91160e9ccc8b7d0d1a1b8c0c85892a44ee12eb444dee23a717b4",
+                calls: &[],
+            },
+            // abs() is only a filter in dbt Fusion, so calling it fails
+            // when part_number is not positive.
+            Reviewed {
+                definition: ("dbt_fabric", "fabric__split_part"),
+                digest: "ada2b8e52130f2236899cd58a45ac729673c54772ed432d78f4b6c7e19d660eb",
+                calls: &[BundledCall::Undefined("abs")],
+            },
+            Reviewed {
+                definition: ("dbt_fabricspark", "fabricspark__split_part"),
+                digest: "56fa311e7e829a4163f617766ef5fa3e8efb40f49f471aad884d03fa4b6a324c",
+                calls: &[],
+            },
+            Reviewed {
+                definition: ("dbt_postgres", "postgres__split_part"),
+                digest: "42c5d113aa3e020d14a632d93651e7010a75211daec0d9c0f4152dc018e2a707",
+                calls: &[
+                    BundledCall::Dbt("_split_part_negative"),
+                    BundledCall::Dbt("default__split_part"),
+                ],
+            },
+            Reviewed {
+                definition: ("dbt_redshift", "redshift__split_part"),
+                digest: "42c5d113aa3e020d14a632d93651e7010a75211daec0d9c0f4152dc018e2a707",
+                calls: &[
+                    BundledCall::Dbt("_split_part_negative"),
+                    BundledCall::Dbt("default__split_part"),
+                ],
+            },
+            Reviewed {
+                definition: ("dbt_spark", "spark__split_part"),
+                digest: "56fa311e7e829a4163f617766ef5fa3e8efb40f49f471aad884d03fa4b6a324c",
+                calls: &[],
+            },
+        ],
     },
     BuiltinMacro {
         name: "type_int",
         params: &[],
         audited: &[("dbt", "default__type_int"), ("dbt", "type_int")],
+        internal: &[],
+        reviewed: &[],
     },
     BuiltinMacro {
         name: "type_string",
@@ -134,6 +245,8 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             ("dbt", "type_string"),
             ("dbt_exasol", "exasol__type_string"),
         ],
+        internal: &[],
+        reviewed: &[],
     },
     BuiltinMacro {
         name: "type_timestamp",
@@ -142,6 +255,8 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             ("dbt", "default__type_timestamp"),
             ("dbt", "type_timestamp"),
         ],
+        internal: &[],
+        reviewed: &[],
     },
 ];
 
@@ -215,6 +330,26 @@ mod tests {
         assert!(is_bundled_package("dbt_postgres"));
         assert!(is_bundled_package("dbt_lakecompute"));
         assert!(!is_bundled_package("dbt_utils"));
+    }
+
+    #[test]
+    fn reviewed_implementations_are_audited_and_call_audited_definitions() {
+        for entry in CATALOG {
+            for reviewed in entry.reviewed {
+                assert!(entry.audited.contains(&reviewed.definition), "{entry:?}");
+                assert_eq!(reviewed.digest.len(), 64);
+                for call in reviewed.calls {
+                    if let BundledCall::Dbt(name) = call {
+                        assert!(
+                            entry.audited.contains(&("dbt", name))
+                                || entry.internal.contains(&("dbt", name)),
+                            "{entry:?}"
+                        );
+                    }
+                }
+            }
+            assert!(entry.internal.iter().all(|(package, _)| *package == "dbt"));
+        }
     }
 
     #[test]
