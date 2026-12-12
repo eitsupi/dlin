@@ -1324,3 +1324,161 @@ fn bundled_dbt_macros_follow_the_dbt_dispatch_order() {
         );
     }
 }
+
+#[test]
+fn undeclared_dispatch_requires_a_proven_root_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("models/upstream.sql", r#"select 1"#);
+    write("models/wrong.sql", r#"select 1"#);
+    write(
+        "macros/dispatch.sql",
+        r#"
+{% macro default__type_timestamp() %}{{ ref('upstream') }}{% endmacro %}
+{% macro type_timestamp() %}{{ ref('wrong') }}{% endmacro %}
+{% macro default__split_part() %}{{ ref('wrong') }}{% endmacro %}
+{% macro default__get_create_index_sql() %}{{ ref('wrong') }}{% endmacro %}
+{% macro default__custom_override() %}{{ ref('wrong') }}{% endmacro %}
+{% macro redshift__custom_override() %}{{ ref('upstream') }}{% endmacro %}
+{% macro default__duplicate() %}{{ ref('wrong') }}{% endmacro %}
+{% macro default__duplicate() %}{{ ref('upstream') }}{% endmacro %}
+{% macro bare_only() %}{{ ref('wrong') }}{% endmacro %}
+"#,
+    );
+    for (model, source) in [
+        (
+            "root_default",
+            r#"{{ adapter.dispatch('type_timestamp', 'other')() }}"#,
+        ),
+        // A BigQuery built-in absent from the effect catalog.
+        (
+            "internal_adapter",
+            r#"{{ adapter.dispatch('split_part', 'other')() }}"#,
+        ),
+        // Redshift can see this Postgres implementation through its parent.
+        (
+            "internal_parent",
+            r#"{{ adapter.dispatch('get_create_index_sql', 'other')() }}"#,
+        ),
+        (
+            "root_override",
+            r#"{{ adapter.dispatch('custom_override', 'other')() }}"#,
+        ),
+        (
+            "duplicate",
+            r#"{{ adapter.dispatch('duplicate', 'other')() }}"#,
+        ),
+        ("bare", r#"{{ adapter.dispatch('bare_only', 'other')() }}"#),
+    ] {
+        write(&format!("models/{model}.sql"), source);
+    }
+
+    write("untracked/other/dbt_project.yml", r#"name: other"#);
+    write("internal/dbt_oracle/dbt_project.yml", r#"name: dbt_oracle"#);
+    write(
+        "internal/dbt_oracle/macros/override.sql",
+        r#"{% macro oracle__type_timestamp() %}{{ ref('wrong') }}{% endmacro %}"#,
+    );
+
+    for (config, dependencies, resolves) in [
+        ("", r#"packages: []"#, true),
+        (
+            "",
+            r#"packages: [{name: other, git: https://example.com/other.git}]"#,
+            false,
+        ),
+        ("", r#"packages: ["#, false),
+        (
+            r#"packages-install-path: macros/dispatch.sql"#,
+            r#"packages: []"#,
+            false,
+        ),
+        (
+            r#"packages-install-path: untracked"#,
+            r#"packages: []"#,
+            false,
+        ),
+        (
+            r#"packages-install-path: internal"#,
+            r#"packages: [{package: org/dbt_oracle}]"#,
+            false,
+        ),
+        (
+            "",
+            r#"packages: [{git: https://example.com/unknown.git}]"#,
+            false,
+        ),
+        (
+            r#"
+dispatch:
+  - macro_namespace: other
+    search_order: []
+"#,
+            r#"packages: []"#,
+            false,
+        ),
+        (
+            r#"
+dispatch:
+  - macro_namespace: other
+    search_order: "{{ var('order') }}"
+"#,
+            r#"packages: []"#,
+            false,
+        ),
+    ] {
+        write("dbt_project.yml", &format!("name: root_project\n{config}"));
+        write("packages.yml", dependencies);
+        let project = DbtProject::load(root).unwrap();
+        let files = discover_files(&project.resolve_paths(root)).unwrap();
+        let report = build_graph_report_with_macro_resolution(
+            root,
+            &files,
+            &project.vars,
+            &project.macro_resolution(root),
+        )
+        .unwrap();
+        let graph = report.graph();
+        assert_eq!(
+            graph.edge_count(),
+            usize::from(resolves),
+            "{config} {dependencies}"
+        );
+        if resolves {
+            assert!(has_edge(graph, "model.upstream", "model.root_default"));
+            let result = analysis(graph, "model.root_default");
+            assert_eq!(result["status"], "partial");
+            let reasons = result["unresolved"].as_array().unwrap();
+            assert_eq!(reasons.len(), 1, "{result}");
+            assert_eq!(reasons[0]["type"], "bundled_macro");
+            assert_eq!(reasons[0]["namespace"], "dbt");
+            assert_eq!(reasons[0]["macro"], "type_timestamp");
+        }
+        for model in [
+            "root_default",
+            "internal_adapter",
+            "internal_parent",
+            "root_override",
+            "duplicate",
+            "bare",
+        ] {
+            if resolves && model == "root_default" {
+                continue;
+            }
+            let result = analysis(graph, &format!("model.{model}"));
+            assert_eq!(
+                result["status"], "partial",
+                "{model} {config} {dependencies}"
+            );
+            assert_eq!(
+                result["unresolved"][0]["type"], "unsupported_dispatch",
+                "{result}"
+            );
+        }
+    }
+}

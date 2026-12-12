@@ -2083,3 +2083,100 @@ fn bundled_dbt_macro_wrappers_pass_arguments_positionally() {
     assert_eq!(ref_names(&e), ["none_left", "wanted"]);
     assert!(e.reasons.is_empty(), "{:?}", e.reasons);
 }
+
+#[test]
+fn dispatch_assumptions_follow_the_callable_until_invocation() {
+    let mut macros = library(&[r#"
+{% macro default__choose(name='upstream') %}{{ ref(name) }}{% endmacro %}
+{% macro default__abort(name=exceptions.raise_compiler_error('stop')) %}{{ ref('unreached') }}{% endmacro %}
+"#])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+
+    for sql in [
+        r#"{% set pick = adapter.dispatch('choose', 'other') %}"#,
+        r#"{% set pick = adapter.dispatch('choose', 'other') %}
+{% if pick is callable %}{{ ref('upstream') }}{% endif %}"#,
+    ] {
+        let result = extract_dependencies(sql, &macros, &HashMap::new());
+        assert!(result.reasons.is_empty(), "{sql}: {:?}", result.reasons);
+        assert!(
+            result
+                .refs
+                .iter()
+                .all(|reference| reference.name == "upstream")
+        );
+    }
+
+    let result = extract_dependencies(
+        r#"{{ adapter.dispatch('abort', 'other')() }} {{ ref('upstream') }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert!(result.refs.is_empty());
+    assert_eq!(codes(&result), ["bundled_macro"]);
+
+    let result = extract_dependencies(
+        r#"{% set pick = adapter.dispatch('choose', 'other') %}
+{{ pick() }} {{ pick() }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&result), ["upstream"]);
+    assert!(matches!(
+        &result.reasons[..],
+        [DependencyReason::BundledMacro { macro_name, at, .. }]
+            if macro_name == "choose"
+                && at.line == Some(1)
+                && at.expr.as_deref() == Some(r#"adapter.dispatch('choose', 'other')"#)
+    ));
+
+    let result = extract_dependencies(
+        r#"{% set pick = adapter.dispatch('choose', 'other') %}
+{% call pick() %}{{ ref('callback') }}{% endcall %}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert!(result.refs.is_empty());
+    assert_eq!(codes(&result), ["unsupported_jinja_construct"]);
+}
+
+#[test]
+fn dispatched_defaults_keep_the_assumption_when_they_register_dependencies() {
+    let mut macros = library(&[r#"
+{% macro default__choose(relation=ref('upstream')) %}{{ relation }}{% endmacro %}
+{% macro default__abort(relation=ref('upstream'), fail=exceptions.raise_compiler_error('stop')) %}{{ ref('unreached') }}{% endmacro %}
+"#])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+
+    for sql in [
+        r#"{{ adapter.dispatch('choose', 'other')() }}"#,
+        r#"{{ adapter.dispatch('abort', 'other')() }}"#,
+    ] {
+        let result = extract_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(ref_names(&result), ["upstream"]);
+        assert_eq!(codes(&result), ["bundled_macro"]);
+    }
+}
+
+#[test]
+fn merging_the_same_dispatched_callable_preserves_its_assumptions() {
+    let mut macros =
+        library(&[r#"{% macro default__choose() %}{{ ref('upstream') }}{% endmacro %}"#])
+            .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    let result = extract_dependencies(
+        r#"{% if target.name == 'prod' %}
+{% set pick = adapter.dispatch('choose', 'other') %}
+{% else %}
+{% set pick = adapter.dispatch('choose', 'another') %}
+{% endif %}
+{{ pick() }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&result), ["upstream"]);
+    assert_eq!(codes(&result), ["bundled_macro"]);
+    assert_eq!(result.reasons.len(), 2);
+}

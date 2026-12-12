@@ -179,16 +179,26 @@ impl<'a> Interp<'a> {
         call: &Call,
     ) -> Ev<AValue> {
         let span = call.span;
-        match callee {
-            AValue::Macro(def) => self.invoke(st, def, args, kwargs, caller, span),
-            AValue::Builtin(Builtin::DbtMacro(name) | Builtin::DbtMacroImplementation(name))
-                if caller.is_some() =>
-            {
-                let causes = self.unsupported(format!("call block of dbt.{name}"), span);
+        if caller.is_some() {
+            let unsupported = match &callee {
+                AValue::Macro(target) if target.dispatch_assumptions.is_some() => Some(format!(
+                    "call block of dispatched macro {}",
+                    target.def.name
+                )),
+                AValue::Builtin(
+                    Builtin::DbtMacro(name) | Builtin::DbtMacroImplementation(name),
+                ) => Some(format!("call block of dbt.{name}")),
+                _ => None,
+            };
+            if let Some(construct) = unsupported {
+                let causes = self.unsupported(construct, span);
                 self.record_used(st, &causes);
                 st.clobber_reachable(args.iter().chain(kwargs.iter().map(|(_, v)| v)), &causes);
-                Ok(AValue::Unknown(causes))
+                return Ok(AValue::Unknown(causes));
             }
+        }
+        match callee {
+            AValue::Macro(def) => self.invoke(st, def, args, kwargs, caller, span),
             AValue::Builtin(builtin) => self.builtin(st, builtin, args, kwargs, call),
             AValue::Unknown(causes) => {
                 // The callee is chosen by an unknown value.
@@ -280,6 +290,11 @@ impl<'a> Interp<'a> {
         mut kwargs: Vec<(Arc<str>, AValue)>,
         caller: Option<AValue>,
     ) -> Ev<AValue> {
+        // Even an abort in a default expression depends on the selected
+        // implementation and can prevent later references from running.
+        if let Some(assumptions) = &target.dispatch_assumptions {
+            self.rec.add_causes(assumptions);
+        }
         let def = &target.def;
         let base = match &target.closure {
             Closure::Project => Scope::new(),
@@ -304,7 +319,6 @@ impl<'a> Interp<'a> {
         let heap = std::mem::take(&mut st.heap);
         let mut frame = State::new(scopes, heap, Output::Known(String::new()), st.path.clone());
         let mut positional = args.into_iter();
-        let mut bind_error = None;
         // An unknown `**kwargs` may supply any parameter that is not given
         // positionally.
         let unknown_kwargs = kwargs
@@ -322,18 +336,14 @@ impl<'a> Interp<'a> {
                 match self.eval(&mut frame, default) {
                     Ok(value) => value,
                     Err(signal) => {
-                        bind_error = Some(signal);
-                        break;
+                        st.heap = frame.heap;
+                        return Err(signal);
                     }
                 }
             } else {
                 AValue::undefined()
             };
             frame.assign(param.clone(), value);
-        }
-        if let Some(signal) = bind_error {
-            st.heap = frame.heap;
-            return Err(signal);
         }
         let rest: Vec<AValue> = positional.collect();
         let varargs = self.alloc(&mut frame, HeapObj::List(rest));

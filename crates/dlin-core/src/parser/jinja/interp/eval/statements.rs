@@ -160,6 +160,7 @@ impl<'a> Interp<'a> {
                 let value = AValue::Macro(MacroRef {
                     def: def.clone(),
                     closure: self.closure_here(st, &def.names),
+                    dispatch_assumptions: None,
                 });
                 st.assign(def.name.clone(), value);
             }
@@ -167,6 +168,7 @@ impl<'a> Interp<'a> {
                 let caller = AValue::Macro(MacroRef {
                     def: caller.clone(),
                     closure: self.closure_here(st, &caller.names),
+                    dispatch_assumptions: None,
                 });
                 let value = self.eval_call(st, call, Some(caller))?;
                 self.emit(st, &value, call.span)?;

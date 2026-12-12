@@ -113,6 +113,22 @@ pub(crate) fn is_bundled_package(name: &str) -> bool {
     BUNDLED_PACKAGES.contains(&name)
 }
 
+// A name-only upper bound across all bundled adapters at FUSION_REVISION,
+// independent of which definitions have been audited for effects. The rows
+// include every suffix that a bundled registration can reach before the
+// default prefix. Absence is evidence only for that Fusion inventory.
+include!("../../../../data/fusion/dispatch_overrides.rs");
+
+pub(super) fn has_bundled_dispatch_override(name: &str) -> bool {
+    DISPATCH_OVERRIDE_NAMES.binary_search(&name).is_ok()
+}
+
+pub(super) fn is_dispatch_internal_package(package: &str) -> bool {
+    // Fusion also treats dbt_<dialect> as internal for dialects whose
+    // packages aren't in the bundled assets.
+    is_bundled_package(package) || DISPATCH_INTERNAL_PACKAGES.binary_search(&package).is_ok()
+}
+
 /// The catalog entry for a `dbt` macro name.
 pub(crate) fn lookup(name: &str) -> Option<&'static BuiltinMacro> {
     CATALOG.iter().find(|entry| entry.name == name)
@@ -135,6 +151,9 @@ mod tests {
 
     #[test]
     fn revision_is_a_full_commit_id() {
+        assert_eq!(DISPATCH_INDEX_REVISION, FUSION_REVISION);
+        assert!(DISPATCH_OVERRIDE_NAMES.is_sorted());
+        assert!(DISPATCH_INTERNAL_PACKAGES.is_sorted());
         assert_eq!(FUSION_REVISION.len(), 40);
         assert!(FUSION_REVISION.bytes().all(|b| b.is_ascii_hexdigit()));
     }

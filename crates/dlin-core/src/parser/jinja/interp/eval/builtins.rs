@@ -395,8 +395,7 @@ impl<'a> Interp<'a> {
                 let namespace = kwarg("macro_namespace")
                     .or_else(|| args.get(1))
                     .and_then(|value| self.string_arg(st, value, span).ok().flatten());
-                // Only an explicitly named root namespace closes the search.
-                // Reject duplicate, unknown, or excess arguments before selecting it.
+                // Reject duplicate, unknown, or excess arguments before resolving dispatch.
                 if let (Some(name), Some(namespace)) = (&name, &namespace)
                     && args.len() <= 2
                     && args.len() + kwargs.len() == 2
@@ -405,7 +404,7 @@ impl<'a> Interp<'a> {
                         .all(|(key, _)| matches!(key.as_ref(), "macro_name" | "macro_namespace"))
                     && (args.is_empty() || kwarg("macro_name").is_none())
                     && (args.len() < 2 || kwarg("macro_namespace").is_none())
-                    && let Some(callee) = self.library.dispatch(name, namespace)
+                    && let Some(callee) = self.resolve_dispatch(name, namespace, span)
                 {
                     return Ok(callee);
                 }
@@ -441,7 +440,7 @@ impl<'a> Interp<'a> {
                             positional.push(keywords.remove(index).1);
                         }
                     }
-                    return match self.library.dispatch(name, "dbt") {
+                    return match self.resolve_dispatch(name, "dbt", span) {
                         Some(callee) => {
                             self.call_value(st, callee, positional, Vec::new(), None, call)
                         }
@@ -461,12 +460,7 @@ impl<'a> Interp<'a> {
                 // reason of its own, since the audit holds for one revision
                 // of dbt Fusion only. The conditions of the path are not
                 // recorded with it: they select no dependency here.
-                self.rec
-                    .add_causes(&Causes::one(DependencyReason::BundledMacro {
-                        namespace: "dbt".to_string(),
-                        macro_name: name.to_string(),
-                        at: self.site(span),
-                    }));
+                self.rec.add_causes(&self.bundled_macro_cause(name, span));
                 let values: Vec<AValue> = args
                     .into_iter()
                     .chain(kwargs.into_iter().map(|(_, value)| value))
@@ -484,6 +478,25 @@ impl<'a> Interp<'a> {
                 ))
             }
         }
+    }
+
+    fn resolve_dispatch(&mut self, name: &str, namespace: &str, span: Span) -> Option<AValue> {
+        let resolution = self.library.dispatch(name, namespace)?;
+        let mut callee = resolution.callee;
+        if resolution.assumes_bundled_absence
+            && let AValue::Macro(target) = &mut callee
+        {
+            target.dispatch_assumptions = Some(self.bundled_macro_cause(name, span));
+        }
+        Some(callee)
+    }
+
+    fn bundled_macro_cause(&self, name: &str, span: Span) -> Causes {
+        Causes::one(DependencyReason::BundledMacro {
+            namespace: "dbt".to_owned(),
+            macro_name: name.to_owned(),
+            at: self.site(span),
+        })
     }
 
     pub(super) fn accept(
