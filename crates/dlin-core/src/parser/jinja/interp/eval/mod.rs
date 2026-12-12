@@ -181,6 +181,8 @@ pub(crate) struct Interp<'a> {
     pub(crate) sql_model: bool,
     proof: Option<sql_proof::SqlProof>,
     pub(crate) steps: u64,
+    /// Optional trials share one model-wide allowance, independent of extraction.
+    proof_steps: u64,
     depth: usize,
     var_frames: Vec<var_template::VarFrame>,
     var_template_tokens: usize,
@@ -215,6 +217,7 @@ impl<'a> Interp<'a> {
             sql_model: false,
             proof: None,
             steps: 0,
+            proof_steps: 0,
             depth: 0,
             var_frames: Vec::new(),
             var_template_tokens: 0,

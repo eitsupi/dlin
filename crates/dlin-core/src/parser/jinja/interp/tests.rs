@@ -2481,6 +2481,11 @@ fn model_sql_dispatch_keeps_argument_edges_and_requires_an_output_sink() {
         ["unsupported_dispatch"]
     );
 
+    let result = extract_model_dependencies("{{ aggregate(dbt.type_string()) }}", &macros, &vars);
+    assert!(
+        matches!(&result.reasons[..], [DependencyReason::BundledMacro { at, .. }] if at.expr.as_deref() == Some("dbt.type_string()"))
+    );
+
     for sql in [
         r#"{% set result = aggregate('id') %}{% if result %}{{ ref('upstream') }}{% endif %}"#,
         r#"{% set result %}{{ aggregate('id') }}{% endset %}{{ ref(result) }}"#,

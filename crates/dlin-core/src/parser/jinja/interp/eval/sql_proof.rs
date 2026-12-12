@@ -8,13 +8,13 @@ use crate::parser::jinja::interp::ir::MacroDef;
 pub(super) struct SqlProof {
     /// None checks the fallback for adapters outside the pinned inventory.
     pub(super) adapter: Option<&'static DispatchAdapter>,
-    pub(super) emit_span: Span,
     pub(super) candidate_depth: usize,
 }
 
 impl Interp<'_> {
     pub(super) fn eval_sql_emit(&mut self, state: &mut State, expr: &Expr) -> Ev<AValue> {
-        if !Self::proof_expression(expr)
+        if self.proof_steps >= MAX_STEPS
+            || !Self::proof_expression(expr)
             || matches!(expr.kind, ExprKind::Var(_) | ExprKind::Const(_))
         {
             return self.eval(state, expr);
@@ -48,16 +48,15 @@ impl Interp<'_> {
             let mut trial = Interp::new(self.library, self.source, self.vars);
             trial.incremental = self.incremental;
             trial.template = self.template;
-            trial.steps = self.steps;
+            trial.steps = self.proof_steps;
             trial.next_heap = self.next_heap;
             trial.record_config = false;
             trial.proof = Some(SqlProof {
                 adapter,
-                emit_span: expr.span,
                 candidate_depth: 0,
             });
             let result = trial.eval(&mut state.clone(), expr);
-            self.steps = trial.steps;
+            self.proof_steps = trial.steps;
             if !matches!(result, Ok(AValue::SqlFragment { dispatch: true }))
                 || trial.rec.refs.iter().any(|r| !self.rec.refs.contains(r))
                 || trial
@@ -185,7 +184,7 @@ mod tests {
             },
             false,
         );
-        let source = r#"{{ adapter.dispatch('choose', 'root')() }}"#;
+        let source = r#"{{ adapter.dispatch('choose', 'root')() }} {{ ref('later') }}"#;
         let template =
             super::super::super::convert::parse_template(source, SourceId::Template).unwrap();
         let vars = HashMap::new();
@@ -193,9 +192,12 @@ mod tests {
         evaluator.sql_model = true;
         // The ordinary call fits. Proving the candidate across the full
         // adapter set would consume more than the remaining budget.
-        evaluator.steps = MAX_STEPS - 20;
+        evaluator.proof_steps = MAX_STEPS - 20;
         evaluator.run_template(&template.body).unwrap();
-        assert!(evaluator.steps > MAX_STEPS);
+        assert!(evaluator.proof_steps > MAX_STEPS);
+        assert!(evaluator.steps < MAX_STEPS);
+        assert_eq!(evaluator.rec.refs.len(), 1);
+        assert_eq!(evaluator.rec.refs[0].name, "later");
         assert!(
             evaluator
                 .rec

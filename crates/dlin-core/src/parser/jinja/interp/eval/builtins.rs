@@ -516,11 +516,6 @@ impl<'a> Interp<'a> {
     }
 
     fn bundled_macro_cause(&self, name: &str, span: Span) -> Causes {
-        let span = self
-            .proof
-            .as_ref()
-            .filter(|p| p.candidate_depth != 0)
-            .map_or(span, |p| p.emit_span);
         Causes::one(DependencyReason::BundledMacro {
             namespace: "dbt".to_owned(),
             macro_name: name.to_owned(),
