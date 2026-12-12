@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use minijinja::Value;
+mod equivalence;
 
 /// Index of a source file in a [`super::library::MacroLibrary`] or of the
 /// template being analysed.

@@ -1094,7 +1094,7 @@ sources:
 {% macro fallback() %}{{ source('raw', 'events') }}{% endmacro %}
 {% macro default__pick() %}{{ ref('root_input') }}{% endmacro %}
 {% macro default__unstable() %}{{ ref('wrong') }}{% endmacro %}
-{% macro postgres__unstable() %}{{ ref('wrong') }}{% endmacro %}
+{% macro postgres__unstable() %}{{ ref('root_input') }}{% endmacro %}
 "#,
     );
     write(
@@ -1131,8 +1131,13 @@ sources:
         r#"{{ pkg.internal() }} {{ adapter.dispatch('type_numeric', 'dbt')() }}"#,
     );
 
-    for (config, picked, ordered) in [
-        ("", Some("model.root_input"), Some("model.package_input")),
+    for (config, picked, ordered, assumes_bundled_absence) in [
+        (
+            "",
+            Some("model.root_input"),
+            Some("model.package_input"),
+            false,
+        ),
         (
             r#"
 dispatch:
@@ -1141,6 +1146,7 @@ dispatch:
 "#,
             Some("model.root_input"),
             Some("model.package_input"),
+            false,
         ),
         (
             r#"
@@ -1150,6 +1156,7 @@ dispatch:
 "#,
             None,
             Some("model.package_input"),
+            false,
         ),
         (
             r#"
@@ -1159,6 +1166,7 @@ dispatch:
 "#,
             None,
             None,
+            false,
         ),
         (
             r#"
@@ -1168,6 +1176,7 @@ dispatch:
 "#,
             None,
             None,
+            false,
         ),
         (
             r#"
@@ -1175,8 +1184,10 @@ dispatch:
   - macro_namespace: pkg
     search_order: [dbt, root_project, pkg]
 "#,
-            None,
-            None,
+            // The pinned internal inventory has neither dispatch name.
+            Some("model.root_input"),
+            Some("model.package_input"),
+            true,
         ),
         (
             r#"
@@ -1186,6 +1197,7 @@ dispatch:
 "#,
             Some("model.root_input"),
             Some("model.package_input"),
+            false,
         ),
     ] {
         write("dbt_project.yml", &format!("name: root_project\n{config}"));
@@ -1224,7 +1236,17 @@ dispatch:
                 );
             }
             let result = analysis(graph, consumer);
-            if expected.is_some() {
+            if assumes_bundled_absence && matches!(consumer, "model.picked" | "model.ordered") {
+                assert_eq!(result["status"], "partial");
+                let reasons = result["unresolved"].as_array().unwrap();
+                // picked resolves dispatch both directly and via pkg.get_pick().
+                let count = if consumer == "model.picked" { 2 } else { 1 };
+                assert_eq!(reasons.len(), count, "{result}");
+                for reason in reasons {
+                    assert_eq!(reason["type"], "bundled_macro");
+                    assert_eq!(reason["namespace"], "dbt");
+                }
+            } else if expected.is_some() {
                 assert_eq!(result, complete(), "{consumer}, {config}");
             } else {
                 assert_eq!(result["status"], "partial");
