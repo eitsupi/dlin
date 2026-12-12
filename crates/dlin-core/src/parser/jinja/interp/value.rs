@@ -592,13 +592,49 @@ fn accepted_on_both(
 
 /// Merge two states of the same frame reached on different paths.
 pub(crate) fn merge_states(a: State, b: State, fallback: &Causes) -> State {
+    merge_states_split(
+        a,
+        b,
+        Split {
+            base: None,
+            fallback,
+        },
+    )
+}
+
+/// Where two merged paths split, for explaining which one was taken.
+#[derive(Clone, Copy)]
+pub(crate) struct Split<'a> {
+    /// The path at the split, when known. Its conditions hold on both.
+    pub(crate) base: Option<&'a Causes>,
+    /// Used when the paths do not tell them apart.
+    pub(crate) fallback: &'a Causes,
+}
+
+impl Split<'_> {
+    /// The reasons that tell paths `a` and `b` apart. From a known split,
+    /// these are all the conditions since: a condition on both paths may
+    /// have had a different outcome on each.
+    pub(crate) fn causes(&self, a: &Causes, b: &Causes) -> Causes {
+        if let Some(base) = self.base {
+            let since = a.union(b).difference(base);
+            if !since.is_empty() {
+                return since;
+            }
+        }
+        path_difference(a, b, self.fallback)
+    }
+}
+
+/// Merge two states of the same frame reached on paths that split at `split`.
+pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State {
     // Only what both paths accepted is accepted after them.
     let accepted = accepted_on_both(&a.accepted, &b.accepted);
     if a.same(&b) {
         return State { accepted, ..a };
     }
     let common = a.path.intersection(&b.path);
-    let causes = path_difference(&a.path, &b.path, fallback);
+    let causes = split.causes(&a.path, &b.path);
     let scopes = a
         .scopes
         .iter()
@@ -643,5 +679,35 @@ pub(crate) fn merge_states(a: State, b: State, fallback: &Causes) -> State {
         out,
         path: common,
         accepted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::dependency::{DependencyReason, ExtractionSite, RuntimeValueSource};
+
+    fn cause(name: &str) -> Causes {
+        Causes::one(DependencyReason::RuntimeValueUnknown {
+            source: RuntimeValueSource::TargetAttribute,
+            name: Some(name.to_string()),
+            at: ExtractionSite::default(),
+        })
+    }
+
+    #[test]
+    fn split_reasons_exclude_the_path_at_the_split() {
+        let (d, a, b) = (cause("d"), cause("a"), cause("b"));
+        let base = d.clone();
+        let split = Split {
+            base: Some(&base),
+            fallback: &Causes::default(),
+        };
+        let left = d.union(&a);
+        let right = left.union(&b);
+        assert_eq!(split.causes(&left, &right), a.union(&b));
+        // Without a known split, only the difference is used.
+        let fallback = Causes::default();
+        assert_eq!(path_difference(&left, &right, &fallback), b);
     }
 }
