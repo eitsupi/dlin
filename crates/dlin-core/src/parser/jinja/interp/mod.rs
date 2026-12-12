@@ -9,6 +9,9 @@
 //! analysis limits are always recorded, since they may hide dependencies.
 
 use std::collections::HashMap;
+use std::hash::Hash;
+
+use indexmap::IndexSet;
 
 mod builtin_macros;
 mod convert;
@@ -106,32 +109,23 @@ fn extract(
     if rec.materialized_unknown {
         rec.config.materialized = None;
     }
-    // The two passes record the same calls again.
-    let mut seen = Vec::new();
-    rec.decisions.retain(|decision| {
-        let new = !seen.contains(decision);
-        if new {
-            seen.push(decision.clone());
-        }
-        new
-    });
     DependencyExtraction {
-        refs: rec.refs,
+        refs: rec.refs.into_iter().collect(),
         ref_sites: rec.ref_sites,
-        sources: rec.sources,
+        sources: rec.sources.into_iter().collect(),
         source_sites: rec.source_sites,
         config: rec.config,
         reasons: rec.reasons.into_iter().collect(),
-        decisions: rec.decisions,
+        decisions: rec.decisions.into_iter().collect(),
     }
 }
 
 /// A template that cannot be parsed: keep only calls whose arguments are
 /// all literals.
 fn recover(sql: &str, line: Option<u32>) -> DependencyExtraction {
-    let (mut refs, mut sources) = recovery::literal_calls(sql);
-    dedup_in_order(&mut refs);
-    dedup_in_order(&mut sources);
+    let (refs, sources) = recovery::literal_calls(sql);
+    let refs = dedup_in_order(refs);
+    let sources = dedup_in_order(sources);
     DependencyExtraction {
         ref_sites: vec![ExtractionSite::default(); refs.len()],
         source_sites: vec![ExtractionSite::default(); sources.len()],
@@ -149,12 +143,10 @@ fn recover(sql: &str, line: Option<u32>) -> DependencyExtraction {
 }
 
 /// Remove repeated items, keeping the first of each.
-fn dedup_in_order<T: PartialEq>(items: &mut Vec<T>) {
-    let mut kept: Vec<T> = Vec::with_capacity(items.len());
-    for item in items.drain(..) {
-        if !kept.contains(&item) {
-            kept.push(item);
-        }
-    }
-    *items = kept;
+fn dedup_in_order<T: Eq + Hash>(items: Vec<T>) -> Vec<T> {
+    items
+        .into_iter()
+        .collect::<IndexSet<T>>()
+        .into_iter()
+        .collect()
 }

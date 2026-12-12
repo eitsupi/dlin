@@ -740,6 +740,51 @@ fn parse_failure_recovers_literal_calls() {
 }
 
 #[test]
+fn parse_failure_keeps_the_first_of_repeated_calls_in_order() {
+    let e = extract(
+        r#"{{ ref('b') }}{{ source('s', 'u') }}{{ ref('a') }}{{ ref('b') }}{{ source('s', 't') }}{{ source('s', 'u') }} {% if %}"#,
+    );
+    let refs: Vec<&str> = e.refs.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(refs, vec!["b", "a"]);
+    let sources: Vec<&str> = e.sources.iter().map(|s| s.table_name.as_str()).collect();
+    assert_eq!(sources, vec!["u", "t"]);
+    assert_eq!((e.ref_sites.len(), e.source_sites.len()), (2, 2));
+}
+
+#[test]
+fn repeated_calls_keep_their_first_order_and_site() {
+    let e = extract(
+        r#"{{ ref('b') }}
+{{ ref('a') }}{{ ref('pkg', 'b') }}{{ ref('b', v=2) }}
+{{ ref('b') }}{{ source('s', 'u') }}{{ source('s', 't') }}
+{{ source('s', 'u') }}"#,
+    );
+    let refs: Vec<_> = e
+        .refs
+        .iter()
+        .map(|r| (r.package.as_deref(), r.name.as_str(), r.version.as_deref()))
+        .collect();
+    assert_eq!(
+        refs,
+        vec![
+            (None, "b", None),
+            (None, "a", None),
+            (Some("pkg"), "b", None),
+            (None, "b", Some("2")),
+        ]
+    );
+    let lines: Vec<_> = e.ref_sites.iter().map(|site| site.line).collect();
+    assert_eq!(lines, vec![Some(1), Some(2), Some(2), Some(2)]);
+    let sources: Vec<_> = e
+        .sources
+        .iter()
+        .zip(&e.source_sites)
+        .map(|(s, site)| (s.table_name.as_str(), site.line))
+        .collect();
+    assert_eq!(sources, vec![("u", Some(3)), ("t", Some(3))]);
+}
+
+#[test]
 fn reasons_carry_the_model_call_site() {
     let e = extract("select 1\n{{ ref(var('m')) }}");
     let DependencyReason::UnresolvedVar { name, at } = &e.reasons[0] else {
