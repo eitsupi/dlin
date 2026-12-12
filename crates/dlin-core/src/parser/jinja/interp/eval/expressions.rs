@@ -9,6 +9,9 @@ impl<'a> Interp<'a> {
         match value {
             AValue::Known(value) => Truth::Known(value.is_true()),
             AValue::Unknown(causes) => Truth::Unknown(causes.clone()),
+            AValue::SqlFragment { .. } | AValue::ProofDispatch(_) => {
+                Truth::Unknown(self.unsupported("SQL proof value in a condition", span))
+            }
             AValue::Heap(id) => match st.heap.get(id) {
                 Some(HeapObj::List(items)) => Truth::Known(!items.is_empty()),
                 Some(HeapObj::Map(entries)) => Truth::Known(!entries.is_empty()),
@@ -65,6 +68,9 @@ impl<'a> Interp<'a> {
         match value {
             AValue::Known(value) => Ok(value.clone()),
             AValue::Unknown(causes) => Err(causes.clone()),
+            AValue::SqlFragment { .. } | AValue::ProofDispatch(_) => {
+                Err(self.unsupported("SQL proof value used as data", span))
+            }
             AValue::Heap(id) => match st.heap.get(id) {
                 Some(HeapObj::List(items)) => items
                     .iter()
@@ -146,6 +152,9 @@ impl<'a> Interp<'a> {
     // ----- expressions --------------------------------------------------
 
     pub(crate) fn eval(&mut self, st: &mut State, expr: &Expr) -> Ev<AValue> {
+        if self.proof.is_some() && !Self::proof_expression(expr) {
+            return Err(Signal::ProofRejected);
+        }
         self.tick(Some(expr.span))?;
         let span = expr.span;
         let value = match &expr.kind {
@@ -287,6 +296,9 @@ impl<'a> Interp<'a> {
             }
             ExprKind::Test { name, expr, args } => {
                 let value = self.eval(st, expr)?;
+                if self.proof.is_some() && !matches!(value, AValue::Known(_)) {
+                    return Err(Signal::ProofRejected);
+                }
                 let mut values = vec![value];
                 for arg in args {
                     values.push(self.eval(st, arg.expr())?);
@@ -337,6 +349,12 @@ impl<'a> Interp<'a> {
                 }
             }
         };
+        if self.proof.is_some()
+            && (matches!(value, AValue::Unknown(_))
+                || matches!(&value, AValue::Known(value) if value.is_undefined()))
+        {
+            return Err(Signal::ProofRejected);
+        }
         if !self.var_frames.is_empty()
             && let AValue::Unknown(causes) = &value
             && causes
@@ -359,6 +377,9 @@ impl<'a> Interp<'a> {
         first: Option<&Expr>,
         second: Option<&Expr>,
     ) -> Ev<AValue> {
+        if self.proof.is_some() {
+            return Err(Signal::ProofRejected);
+        }
         let original = st.path.clone();
         let mut results: Vec<(State, AValue)> = Vec::new();
         let mut exits: Vec<Signal> = Vec::new();
@@ -456,6 +477,22 @@ impl<'a> Interp<'a> {
         right: &AValue,
         span: Span,
     ) -> AValue {
+        if self.proof.is_some() && op == BinOp::Concat {
+            match (left, right) {
+                (AValue::SqlFragment { dispatch: a }, AValue::SqlFragment { dispatch: b }) => {
+                    return AValue::SqlFragment { dispatch: *a || *b };
+                }
+                (AValue::SqlFragment { dispatch }, AValue::Known(value))
+                | (AValue::Known(value), AValue::SqlFragment { dispatch })
+                    if value.as_str().is_some() =>
+                {
+                    return AValue::SqlFragment {
+                        dispatch: *dispatch,
+                    };
+                }
+                _ => {}
+            }
+        }
         if matches!(op, BinOp::In | BinOp::NotIn)
             && let Some(contains) = string_membership(st, left, right)
         {
@@ -694,6 +731,9 @@ impl<'a> Interp<'a> {
             }
             AValue::MacroNamespace(namespace) => self.namespace_member(namespace, name, span),
             AValue::Macro(_) | AValue::Builtin(_) => AValue::undefined(),
+            AValue::SqlFragment { .. } | AValue::ProofDispatch(_) => {
+                AValue::Unknown(self.unsupported("SQL proof value used as an object", span))
+            }
         }
     }
 

@@ -32,6 +32,7 @@ mod calls;
 mod expressions;
 mod methods;
 mod scan;
+mod sql_proof;
 mod statements;
 mod var_template;
 
@@ -50,6 +51,8 @@ pub(crate) enum Signal {
     Abort,
     /// The work budget is exhausted.
     Budget,
+    /// The current isolated trial cannot establish effect-free SQL output.
+    ProofRejected,
 }
 
 type Ev<T> = Result<T, Signal>;
@@ -175,7 +178,11 @@ pub(crate) struct Interp<'a> {
     source: &'a str,
     vars: &'a HashMap<String, serde_json::Value>,
     pub(crate) incremental: bool,
+    pub(crate) sql_model: bool,
+    proof: Option<sql_proof::SqlProof>,
     pub(crate) steps: u64,
+    /// Optional trials share one model-wide allowance, independent of extraction.
+    proof_steps: u64,
     depth: usize,
     var_frames: Vec<var_template::VarFrame>,
     var_template_tokens: usize,
@@ -207,7 +214,10 @@ impl<'a> Interp<'a> {
             source,
             vars,
             incremental: false,
+            sql_model: false,
+            proof: None,
             steps: 0,
+            proof_steps: 0,
             depth: 0,
             var_frames: Vec::new(),
             var_template_tokens: 0,

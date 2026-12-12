@@ -136,6 +136,12 @@ pub(crate) struct ContextObject {
 pub(crate) enum AValue {
     Known(Value),
     Unknown(Causes),
+    /// Only produced by an isolated SQL output proof.
+    SqlFragment {
+        dispatch: bool,
+    },
+    /// Invoking this selected dispatch implementation starts an effect check.
+    ProofDispatch(Box<AValue>),
     Heap(HeapId),
     Macro(MacroRef),
     /// A package receiver for macro lookup. Ownership is checked by the library.
@@ -236,6 +242,9 @@ pub(crate) enum Output {
     /// Not tracked (the template's own output).
     Discard,
     Known(String),
+    SqlFragment {
+        dispatch: bool,
+    },
     Unknown(Causes),
 }
 
@@ -246,10 +255,20 @@ impl Output {
         }
     }
 
+    pub(crate) fn push_fragment(&mut self, dispatch: bool) {
+        match self {
+            Output::Known(_) => *self = Output::SqlFragment { dispatch },
+            Output::SqlFragment { dispatch: present } => *present |= dispatch,
+            Output::Discard | Output::Unknown(_) => {}
+        }
+    }
+
     pub(crate) fn push_unknown(&mut self, causes: &Causes) {
         match self {
             Output::Discard => {}
-            Output::Known(_) => *self = Output::Unknown(causes.clone()),
+            Output::Known(_) | Output::SqlFragment { .. } => {
+                *self = Output::Unknown(causes.clone())
+            }
             Output::Unknown(existing) => *existing = existing.union(causes),
         }
     }
@@ -259,6 +278,7 @@ impl Output {
             Output::Discard => AValue::none(),
             Output::Known(text) => AValue::Known(Value::from_safe_string(text)),
             Output::Unknown(causes) => AValue::Unknown(causes),
+            Output::SqlFragment { dispatch } => AValue::SqlFragment { dispatch },
         }
     }
 
@@ -324,6 +344,16 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Heap objects are shared, but a snapshot copies the map entries and bindings.
+    pub(crate) fn snapshot_cost(&self) -> u64 {
+        1 + self.heap.0.len() as u64
+            + self
+                .scopes
+                .iter()
+                .map(|scope| 1 + scope.len() as u64)
+                .sum::<u64>()
+    }
+
     pub(crate) fn new(scopes: Vec<Scope>, heap: Heap, out: Output, path: Causes) -> Self {
         Self {
             scopes,
