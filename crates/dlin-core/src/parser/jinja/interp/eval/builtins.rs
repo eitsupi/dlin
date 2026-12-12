@@ -576,10 +576,9 @@ impl<'a> Interp<'a> {
         // A call already accepted on every way here is a dependency whether
         // or not the conditions since hold. A proof trial keeps the
         // conditions, since only its reasons are compared.
-        if self.proof.is_some() || !st.has_accepted(&call) {
+        if self.proof.is_some() || !st.accept_call(call) {
             self.rec.add_causes(&st.path);
         }
-        st.mark_accepted(call);
         let at = self.site(span);
         if let Some(r) = &reference {
             self.rec.add_ref(r.clone(), at.clone());

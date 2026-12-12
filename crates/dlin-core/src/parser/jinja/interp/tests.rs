@@ -411,6 +411,47 @@ fn dependency_accepted_in_a_later_loop_filter_is_not_repeated() {
 }
 
 #[test]
+fn calls_beyond_the_tracked_limit_keep_their_conditions() {
+    // A path tracks up to 256 accepted calls: `m0` to `m255` here.
+    let e = extract(
+        r#"{% for i in range(257) %}{{ ref('m' ~ i) }}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('m0') }}{{ ref('m255') }}{% endif %}
+{% if target.schema == 'x' %}{{ ref('m256') }}{% endif %}"#,
+    );
+    assert_eq!(e.refs.len(), 257);
+    assert_eq!(runtime_names(&e), vec!["target.schema"]);
+}
+
+#[test]
+fn calls_beyond_the_tracked_limit_alone_are_not_a_reason() {
+    let e = extract(r#"{% for i in range(300) %}{{ ref('m' ~ i) }}{% endfor %}"#);
+    assert_eq!(e.refs.len(), 300);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn tracked_limit_counts_refs_and_sources_together() {
+    let e = extract(
+        r#"{% for i in range(255) %}{{ ref('m' ~ i) }}{% endfor %}
+{{ source('s', 't') }}{{ source('s', 'u') }}
+{% if target.name == 'prod' %}{{ source('s', 't') }}{% endif %}
+{% if target.schema == 'x' %}{{ source('s', 'u') }}{% endif %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.schema"]);
+}
+
+#[test]
+fn both_branches_filling_the_last_tracked_slot_keep_it() {
+    let e = extract(
+        r#"{% for i in range(255) %}{{ ref('m' ~ i) }}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('x') }}{% else %}{{ ref('x') }}{% endif %}
+{% if target.schema == 'x' %}{{ ref('x') }}{% endif %}
+{% if target.database == 'x' %}{{ ref('y') }}{% endif %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.database", "target.name"]);
+}
+
+#[test]
 fn macro_sees_what_its_caller_accepted() {
     let e = extract_with(
         r#"{{ ref('a') }}{{ m() }}"#,
