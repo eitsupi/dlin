@@ -495,11 +495,19 @@ fn describe(reason: &NodeDependencyReason) -> (String, &'static str, &'static st
         ),
         R::BundledMacro { macro_name, .. } => (
             format!(
-                "resolving '{}' relies on the bundled macros of a fixed dbt Fusion revision",
-                macro_name
+                "'{macro_name}' reaches the bundled implementations audited at a fixed dbt Fusion revision"
             ),
             MAY_OMIT_OR_ADD,
             "check that your dbt version and adapter select an implementation with the same dependencies",
+        ),
+        R::BundledDispatchAssumption { macro_name, .. } => (
+            format!(
+                "dispatching '{macro_name}' to a project macro relies on no higher-priority \
+                 registration among the bundled macros of a fixed dbt Fusion revision"
+            ),
+            MAY_OMIT_OR_ADD,
+            "check that your dbt version and adapter bundle no implementation of it \
+             that comes before the project macro",
         ),
         R::PackageNotInstalled { namespace, .. } => (
             format!("declared package '{namespace}' is not installed"),

@@ -75,11 +75,13 @@ impl Interp<'_> {
             if !matches!(result, Ok(AValue::SqlFragment { dispatch: true }))
                 || !trial.rec.refs.is_subset(&self.rec.refs)
                 || !trial.rec.sources.is_subset(&self.rec.sources)
-                || trial
-                    .rec
-                    .reasons
-                    .iter()
-                    .any(|r| !matches!(r, DependencyReason::BundledMacro { .. }))
+                || trial.rec.reasons.iter().any(|r| {
+                    !matches!(
+                        r,
+                        DependencyReason::BundledMacro { .. }
+                            | DependencyReason::BundledDispatchAssumption { .. }
+                    )
+                })
             {
                 return None;
             }

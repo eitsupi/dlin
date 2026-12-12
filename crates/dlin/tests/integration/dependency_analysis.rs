@@ -775,7 +775,39 @@ fn accept_gap_takes_bundled_dbt_macros_by_their_own_code() {
     };
     assert!(!policy(&[]));
     assert!(!policy(&["unsupported_macro_namespace:dbt"]));
+    assert!(!policy(&["bundled_dispatch_assumption:dbt"]));
     assert!(policy(&["bundled_macro:dbt"]));
+}
+
+/// A node that both reaches an audited implementation and calls a project
+/// macro selected under the assumption needs a rule for each.
+#[test]
+fn accept_gap_needs_both_bundled_rules_when_a_node_relies_on_both() {
+    let tmp = small_project(&[
+        ("models/leaf.sql", "select 1 as id\n"),
+        ("models/upstream.sql", "select 1 as id\n"),
+        (
+            "models/both.sql",
+            "select cast(id as {{ dbt.type_string() }}) as id \
+             from {{ adapter.dispatch('pick', 'other_ns')() }}\n",
+        ),
+        (
+            "macros/pick.sql",
+            r#"{% macro default__pick() %}{{ ref('upstream') }}{% endmacro %}"#,
+        ),
+    ]);
+    let policy = |rules: &[&str]| {
+        let report = impact_json(tmp.path(), &["leaf"], rules).remove(0);
+        assert_eq!(report["impacted_nodes"], serde_json::json!([]));
+        assert_eq!(report["proves_no_impact"], false);
+        report["policy"]["acceptable"].as_bool().unwrap()
+    };
+    assert!(!policy(&["bundled_macro:dbt"]));
+    assert!(!policy(&["bundled_dispatch_assumption:dbt"]));
+    assert!(policy(&[
+        "bundled_macro:dbt",
+        "bundled_dispatch_assumption:dbt"
+    ]));
 }
 
 /// The same rules can accept the gaps of one input and not another.
@@ -872,7 +904,7 @@ fn accept_gap_rejects_rules_that_cannot_match() {
 }
 
 #[test]
-fn undeclared_dispatch_recovers_edges_under_a_bundled_macro_assumption() {
+fn undeclared_dispatch_recovers_edges_under_a_bundled_dispatch_assumption() {
     let tmp = small_project(&[
         ("models/leaf.sql", r#"select 1 as id"#),
         ("models/upstream.sql", r#"select 1 as id"#),
@@ -885,7 +917,11 @@ fn undeclared_dispatch_recovers_edges_under_a_bundled_macro_assumption() {
             r#"{% macro default__pick() %}{{ ref('upstream') }}{% endmacro %}"#,
         ),
     ]);
-    let reports = impact_json(tmp.path(), &["upstream", "leaf"], &["bundled_macro:dbt"]);
+    let reports = impact_json(
+        tmp.path(),
+        &["upstream", "leaf"],
+        &["bundled_dispatch_assumption:dbt"],
+    );
     let node = &reports[0]["impacted_nodes"][0];
     assert_eq!(node["unique_id"], "model.dispatched");
     assert_eq!(node["dependency_analysis"]["status"], "partial");
@@ -893,7 +929,7 @@ fn undeclared_dispatch_recovers_edges_under_a_bundled_macro_assumption() {
         .as_array()
         .unwrap();
     assert_eq!(reasons.len(), 1);
-    assert_eq!(reasons[0]["type"], "bundled_macro");
+    assert_eq!(reasons[0]["type"], "bundled_dispatch_assumption");
     assert_eq!(reasons[0]["namespace"], "dbt");
     assert_eq!(reasons[0]["macro"], "pick");
     assert_eq!(
@@ -907,4 +943,8 @@ fn undeclared_dispatch_recovers_edges_under_a_bundled_macro_assumption() {
     let observed = &impact_json(tmp.path(), &["leaf"], &[])[0];
     assert_eq!(observed["exploration"], leaf["exploration"]);
     assert_eq!(observed["policy"]["acceptable"], false);
+    // Accepting the audited implementations does not accept the assumption.
+    let audited_only = &impact_json(tmp.path(), &["leaf"], &["bundled_macro:dbt"])[0];
+    assert_eq!(audited_only["exploration"], leaf["exploration"]);
+    assert_eq!(audited_only["policy"]["acceptable"], false);
 }
