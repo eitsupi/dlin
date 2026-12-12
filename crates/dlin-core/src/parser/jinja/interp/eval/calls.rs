@@ -290,6 +290,11 @@ impl<'a> Interp<'a> {
         mut kwargs: Vec<(Arc<str>, AValue)>,
         caller: Option<AValue>,
     ) -> Ev<AValue> {
+        // Even an abort in a default expression depends on the selected
+        // implementation and can prevent later references from running.
+        if let Some(assumptions) = &target.dispatch_assumptions {
+            self.rec.add_causes(assumptions);
+        }
         let def = &target.def;
         let base = match &target.closure {
             Closure::Project => Scope::new(),
@@ -314,16 +319,6 @@ impl<'a> Interp<'a> {
         let heap = std::mem::take(&mut st.heap);
         let mut frame = State::new(scopes, heap, Output::Known(String::new()), st.path.clone());
         let mut positional = args.into_iter();
-        let mut bind_error = None;
-        let before_defaults = (target.dispatch_assumptions.is_some() && !def.defaults.is_empty())
-            .then(|| {
-                (
-                    self.rec.decisions.len(),
-                    self.rec.reasons.len(),
-                    self.rec.config.clone(),
-                    self.rec.materialized_unknown,
-                )
-            });
         // An unknown `**kwargs` may supply any parameter that is not given
         // positionally.
         let unknown_kwargs = kwargs
@@ -341,37 +336,14 @@ impl<'a> Interp<'a> {
                 match self.eval(&mut frame, default) {
                     Ok(value) => value,
                     Err(signal) => {
-                        bind_error = Some(signal);
-                        break;
+                        st.heap = frame.heap;
+                        return Err(signal);
                     }
                 }
             } else {
                 AValue::undefined()
             };
             frame.assign(param.clone(), value);
-        }
-        // A default expression can add dependencies or config before a
-        // later default aborts. The retained effects still depend on the
-        // selected implementation even when its body will not run.
-        if let Some(assumptions) = &target.dispatch_assumptions
-            && (bind_error.is_none()
-                || before_defaults.is_some_and(
-                    |(decisions, reasons, config, materialized_unknown)| {
-                        self.rec.decisions[decisions..]
-                            .iter()
-                            .any(|decision| decision.outcome != DecisionOutcome::SkippedKnownFalse)
-                            || self.rec.reasons.len() != reasons
-                            || self.rec.config.materialized != config.materialized
-                            || self.rec.config.tags != config.tags
-                            || self.rec.materialized_unknown != materialized_unknown
-                    },
-                ))
-        {
-            self.rec.add_causes(assumptions);
-        }
-        if let Some(signal) = bind_error {
-            st.heap = frame.heap;
-            return Err(signal);
         }
         let rest: Vec<AValue> = positional.collect();
         let varargs = self.alloc(&mut frame, HeapObj::List(rest));

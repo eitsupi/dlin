@@ -2085,7 +2085,7 @@ fn bundled_dbt_macro_wrappers_pass_arguments_positionally() {
 }
 
 #[test]
-fn dispatch_assumptions_follow_the_callable_until_its_body_runs() {
+fn dispatch_assumptions_follow_the_callable_until_invocation() {
     let mut macros = library(&[r#"
 {% macro default__choose(name='upstream') %}{{ ref(name) }}{% endmacro %}
 {% macro default__abort(name=exceptions.raise_compiler_error('stop')) %}{{ ref('unreached') }}{% endmacro %}
@@ -2097,7 +2097,6 @@ fn dispatch_assumptions_follow_the_callable_until_its_body_runs() {
         r#"{% set pick = adapter.dispatch('choose', 'other') %}"#,
         r#"{% set pick = adapter.dispatch('choose', 'other') %}
 {% if pick is callable %}{{ ref('upstream') }}{% endif %}"#,
-        r#"{{ adapter.dispatch('abort', 'other')() }}"#,
     ] {
         let result = extract_dependencies(sql, &macros, &HashMap::new());
         assert!(result.reasons.is_empty(), "{sql}: {:?}", result.reasons);
@@ -2108,6 +2107,14 @@ fn dispatch_assumptions_follow_the_callable_until_its_body_runs() {
                 .all(|reference| reference.name == "upstream")
         );
     }
+
+    let result = extract_dependencies(
+        r#"{{ adapter.dispatch('abort', 'other')() }} {{ ref('upstream') }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert!(result.refs.is_empty());
+    assert_eq!(codes(&result), ["bundled_macro"]);
 
     let result = extract_dependencies(
         r#"{% set pick = adapter.dispatch('choose', 'other') %}
