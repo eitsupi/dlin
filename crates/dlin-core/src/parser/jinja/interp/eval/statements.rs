@@ -20,17 +20,23 @@ impl<'a> Interp<'a> {
     }
 
     pub(super) fn exec_block(&mut self, state: State, body: &[Stmt]) -> Ev<Flow> {
-        let mut flow = Flow::normal(state);
+        // Exits of different statements split from the path at the start.
+        let entry = state.path.clone();
         let fallback = Causes::default();
+        let split = Split {
+            base: Some(&entry),
+            fallback: &fallback,
+        };
+        let mut flow = Flow::normal(state);
         for stmt in body {
             let Some(current) = flow.normal.take() else {
                 break;
             };
             let next = self.exec_stmt(current, stmt)?;
             flow.normal = next.normal;
-            flow.ret = merge_ret(flow.ret, next.ret, &fallback);
-            flow.brk = merge_opt(flow.brk, next.brk, &fallback);
-            flow.cont = merge_opt(flow.cont, next.cont, &fallback);
+            flow.ret = merge_ret_split(flow.ret, next.ret, split);
+            flow.brk = merge_opt_split(flow.brk, next.brk, split);
+            flow.cont = merge_opt_split(flow.cont, next.cont, split);
         }
         Ok(flow)
     }
@@ -255,7 +261,11 @@ impl<'a> Interp<'a> {
         // conditions of both sides, which merging would intersect.
         let only = |paths: &[Option<Causes>; 4]| paths.iter().flatten().count() == 1;
         let unconditional = only(&pa) && only(&pb);
-        let mut flow = merge_flows(fa, fb, causes);
+        let split = Split {
+            base: Some(&original),
+            fallback: causes,
+        };
+        let mut flow = merge_flows_split(fa, fb, split);
         for (index, state) in [
             flow.normal.as_mut(),
             flow.brk.as_mut(),

@@ -508,6 +508,62 @@ fn sides_that_only_return_do_not_keep_the_conditions() {
 }
 
 #[test]
+fn returned_value_keeps_the_conditions_of_an_earlier_return() {
+    // `x` when both target.name and target.schema match, `y` otherwise.
+    for tail in [
+        r#"{% if target.database == 'c' %}{{ return('y') }}{% endif %}{{ return('y') }}"#,
+        r#"{% if target.database == 'c' %}{{ return('y') }}{% endif %}y"#,
+    ] {
+        let def = format!(
+            r#"{{% macro m() %}}{{% if target.name == 'a' %}}{{% if target.schema == 'b' %}}{{{{ return('x') }}}}{{% endif %}}{{% endif %}}{tail}{{% endmacro %}}"#
+        );
+        let e = extract_with("{{ ref(m()) }}", &[&def], &[]);
+        assert!(e.refs.is_empty(), "{tail}");
+        let names = runtime_names(&e);
+        assert!(
+            names.contains(&"target.name") && names.contains(&"target.schema"),
+            "{tail}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn returns_on_both_sides_under_other_conditions_keep_all_of_them() {
+    let e = in_macro(
+        r#"{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% else %}{% if target.database == 'c' %}{{ return('') }}{% endif %}{% endif %}{{ ref('x') }}"#,
+    );
+    assert_eq!(
+        runtime_names(&e),
+        vec!["target.database", "target.name", "target.schema"]
+    );
+}
+
+#[test]
+fn branch_inside_a_condition_restores_that_condition() {
+    let e = in_macro(
+        r#"{% if target.database == 'd' %}{% if target.name == 'a' %}{% set k = 1 %}{% else %}{% set k = 2 %}{% endif %}{{ ref('x') }}{% endif %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.database"]);
+}
+
+#[test]
+fn compiler_error_on_one_side_does_not_keep_the_conditions() {
+    let e = in_macro(
+        r#"{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ exceptions.raise_compiler_error('stop') }}{% endif %}{% endif %}{{ ref('x') }}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["x"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn continue_on_one_side_keeps_the_conditions_in_the_same_iteration() {
+    let e = extract(
+        r#"{% for i in [1] %}{% if target.name == 'a' %}{% if target.schema == 'b' %}{% continue %}{% endif %}{% endif %}{{ ref('x') }}{% endfor %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.name", "target.schema"]);
+}
+
+#[test]
 fn return_on_one_side_without_later_dependencies_is_not_a_reason() {
     let e = in_macro(
         r#"{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% endif %}select 1"#,

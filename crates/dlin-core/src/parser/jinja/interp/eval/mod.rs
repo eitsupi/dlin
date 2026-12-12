@@ -18,7 +18,7 @@ use super::known;
 use super::library::MacroLibrary;
 use super::value::{
     AValue, AcceptedCall, Builtin, Causes, Closure, ContextObject, Heap, HeapId, HeapObj, MacroRef,
-    Output, Reason, Scope, State, merge_states, merge_value, path_difference,
+    Output, Reason, Scope, Split, State, merge_states, merge_states_split, merge_value,
 };
 use crate::graph::dependency::{
     AnalysisLimit, DependencyFunction, DependencyReason, ExtractionSite, RuntimeValueSource,
@@ -137,8 +137,19 @@ impl Flow {
 }
 
 fn merge_opt(a: Option<State>, b: Option<State>, fallback: &Causes) -> Option<State> {
+    merge_opt_split(
+        a,
+        b,
+        Split {
+            base: None,
+            fallback,
+        },
+    )
+}
+
+fn merge_opt_split(a: Option<State>, b: Option<State>, split: Split<'_>) -> Option<State> {
     match (a, b) {
-        (Some(x), Some(y)) => Some(merge_states(x, y, fallback)),
+        (Some(x), Some(y)) => Some(merge_states_split(x, y, split)),
         (x, None) => x,
         (None, y) => y,
     }
@@ -149,23 +160,38 @@ fn merge_ret(
     b: Option<(State, AValue)>,
     fallback: &Causes,
 ) -> Option<(State, AValue)> {
+    merge_ret_split(
+        a,
+        b,
+        Split {
+            base: None,
+            fallback,
+        },
+    )
+}
+
+fn merge_ret_split(
+    a: Option<(State, AValue)>,
+    b: Option<(State, AValue)>,
+    split: Split<'_>,
+) -> Option<(State, AValue)> {
     match (a, b) {
         (Some((sa, va)), Some((sb, vb))) => {
-            let causes = path_difference(&sa.path, &sb.path, fallback);
+            let causes = split.causes(&sa.path, &sb.path);
             let value = merge_value(&va, &vb, &causes);
-            Some((merge_states(sa, sb, fallback), value))
+            Some((merge_states_split(sa, sb, split), value))
         }
         (x, None) => x,
         (None, y) => y,
     }
 }
 
-fn merge_flows(a: Flow, b: Flow, fallback: &Causes) -> Flow {
+fn merge_flows_split(a: Flow, b: Flow, split: Split<'_>) -> Flow {
     Flow {
-        normal: merge_opt(a.normal, b.normal, fallback),
-        ret: merge_ret(a.ret, b.ret, fallback),
-        brk: merge_opt(a.brk, b.brk, fallback),
-        cont: merge_opt(a.cont, b.cont, fallback),
+        normal: merge_opt_split(a.normal, b.normal, split),
+        ret: merge_ret_split(a.ret, b.ret, split),
+        brk: merge_opt_split(a.brk, b.brk, split),
+        cont: merge_opt_split(a.cont, b.cont, split),
     }
 }
 
