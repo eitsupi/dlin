@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use minijinja::Value;
+use minijinja::{Value, value::ValueKind};
 
 use super::ir::MacroDef;
 use crate::graph::dependency::ExtractedDependencyReason;
@@ -137,6 +137,8 @@ pub(crate) struct ContextObject {
 pub(crate) enum AValue {
     Known(Value),
     Unknown(Causes),
+    /// The text is unknown, but the value cannot contain a callable.
+    UnknownString(Causes),
     /// Only produced by an isolated SQL output proof.
     SqlFragment {
         dispatch: bool,
@@ -167,7 +169,8 @@ impl AValue {
     pub(crate) fn same(&self, other: &AValue) -> bool {
         match (self, other) {
             (AValue::Known(a), AValue::Known(b)) => a.kind() == b.kind() && a == b,
-            (AValue::Unknown(a), AValue::Unknown(b)) => a == b,
+            (AValue::UnknownString(a), AValue::UnknownString(b))
+            | (AValue::Unknown(a), AValue::Unknown(b)) => a == b,
             (AValue::Heap(a), AValue::Heap(b)) => a == b,
             (AValue::Macro(a), AValue::Macro(b)) => {
                 a.same_target(b) && a.dispatch_assumptions == b.dispatch_assumptions
@@ -180,9 +183,14 @@ impl AValue {
         }
     }
 
+    pub(crate) fn is_string(&self) -> bool {
+        matches!(self, Self::UnknownString(_))
+            || matches!(self, Self::Known(v) if v.kind() == ValueKind::String)
+    }
+
     pub(crate) fn causes(&self) -> Option<&Causes> {
         match self {
-            AValue::Unknown(causes) => Some(causes),
+            AValue::Unknown(causes) | AValue::UnknownString(causes) => Some(causes),
             _ => None,
         }
     }
@@ -247,6 +255,8 @@ pub(crate) enum Output {
         dispatch: bool,
     },
     Unknown(Causes),
+    /// The text is unknown, but the value cannot contain a callable.
+    UnknownString(Causes),
 }
 
 impl Output {
@@ -260,13 +270,16 @@ impl Output {
         match self {
             Output::Known(_) => *self = Output::SqlFragment { dispatch },
             Output::SqlFragment { dispatch: present } => *present |= dispatch,
-            Output::Discard | Output::Unknown(_) => {}
+            Output::Discard | Output::Unknown(_) | Output::UnknownString(_) => {}
         }
     }
 
-    pub(crate) fn push_unknown(&mut self, causes: &Causes) {
+    pub(crate) fn push_unknown(&mut self, causes: &Causes, string: bool) {
         match self {
             Output::Discard => {}
+            Output::Known(_) if string => *self = Output::UnknownString(causes.clone()),
+            Output::UnknownString(existing) if string => *existing = existing.union(causes),
+            Output::UnknownString(existing) => *self = Output::Unknown(existing.union(causes)),
             Output::Known(_) | Output::SqlFragment { .. } => {
                 *self = Output::Unknown(causes.clone())
             }
@@ -278,6 +291,7 @@ impl Output {
         match self {
             Output::Discard => AValue::none(),
             Output::Known(text) => AValue::Known(Value::from_safe_string(text)),
+            Output::UnknownString(causes) => AValue::UnknownString(causes),
             Output::Unknown(causes) => AValue::Unknown(causes),
             Output::SqlFragment { dispatch } => AValue::SqlFragment { dispatch },
         }
@@ -287,7 +301,8 @@ impl Output {
         match (self, other) {
             (Output::Discard, Output::Discard) => true,
             (Output::Known(a), Output::Known(b)) => a == b,
-            (Output::Unknown(a), Output::Unknown(b)) => a == b,
+            (Output::UnknownString(a), Output::UnknownString(b))
+            | (Output::Unknown(a), Output::Unknown(b)) => a == b,
             _ => false,
         }
     }
@@ -493,11 +508,15 @@ pub(crate) fn merge_value(a: &AValue, b: &AValue, causes: &Causes) -> AValue {
         causes.clone()
     };
     for value in [a, b] {
-        if let AValue::Unknown(c) = value {
+        if let Some(c) = value.causes() {
             merged = merged.union(c);
         }
     }
-    AValue::Unknown(merged)
+    if a.is_string() && b.is_string() {
+        AValue::UnknownString(merged)
+    } else {
+        AValue::Unknown(merged)
+    }
 }
 
 /// The reasons that tell two paths apart. Paths can depend on the same
@@ -669,7 +688,15 @@ pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State 
     let out = match (&a.out, &b.out) {
         (x, y) if x.same(y) => a.out.clone(),
         (Output::Discard, _) | (_, Output::Discard) => Output::Discard,
-        (Output::Unknown(x), Output::Unknown(y)) => Output::Unknown(x.union(y).union(&causes)),
+        (Output::Known(_), Output::Known(_)) => Output::UnknownString(causes.clone()),
+        (Output::UnknownString(x), Output::UnknownString(y)) => {
+            Output::UnknownString(x.union(y).union(&causes))
+        }
+        (Output::UnknownString(x), Output::Known(_))
+        | (Output::Known(_), Output::UnknownString(x)) => Output::UnknownString(x.union(&causes)),
+        (Output::Unknown(x), Output::UnknownString(y))
+        | (Output::UnknownString(x), Output::Unknown(y))
+        | (Output::Unknown(x), Output::Unknown(y)) => Output::Unknown(x.union(y).union(&causes)),
         (Output::Unknown(x), _) | (_, Output::Unknown(x)) => Output::Unknown(x.union(&causes)),
         _ => Output::Unknown(causes.clone()),
     };

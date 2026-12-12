@@ -10,7 +10,8 @@ assumptions of its audit, when moving to another revision:
   the catalog lists;
 - for each entry, the definitions it can select, the wrapper and every
   `<prefix>__<name>` macro, are the audited ones, each defined once;
-- each of them takes the entry's parameters, all required;
+- each definition takes the declared required parameters, including any
+  implementation-specific parameter names;
 - the wrapper is exactly `{{ return(adapter.dispatch('<name>', 'dbt')(<params>)) }}`;
 - the Jinja in each implementation only renders its parameters: it calls
   nothing but `api.Column.translate_type` and `dbt.default__<name>`
@@ -25,7 +26,9 @@ assumptions of its audit, when moving to another revision:
   package defines. Its Jinja may also set new local values with block `set`,
   compute with them, return one of them and compare an uppercased parameter
   to a string literal in a branch, but may not use any other name,
-  method, filter or call. That an unqualified name is not a function either
+  method, filter or call outside the exact tag sequences below. These also
+  check method receivers and predicate definitions. Recheck the environment
+  function tojson at revision changes (dbt-jinja-utils/src/functions/base.rs). That an unqualified name is not a function either
   (`Undefined` in the catalog) is not checked here: when moving to another
   revision, check that dbt Fusion registers no global function of that name;
 - each internal definition (`internal`), called directly by `dbt.<name>`, is
@@ -78,7 +81,8 @@ REVIEWED_KEYWORDS = KEYWORDS | {
     "elif", "set", "endset", "not", "and", "or", "true", "false", "none",
 }
 # How each kind of declared call is written.
-CALL_KINDS = {"Dbt": "dbt", "Undefined": "unqualified", "Dispatch": "dispatch"}
+CALL_KINDS = {"Dbt": "dbt", "Undefined": "unqualified", "Dispatch": "dispatch",
+              "Helper": "helper", "Method": "method"}
 
 
 def tokens(text, pattern=TOKEN):
@@ -126,7 +130,7 @@ def bundled(checkout):
     return packages, definitions
 
 
-Entry = collections.namedtuple("Entry", "params audited internal reviewed")
+Entry = collections.namedtuple("Entry", "params audited internal reviewed signatures", defaults=[None])
 
 
 def catalog(source=None):
@@ -147,9 +151,10 @@ def catalog(source=None):
     )
     for name, params, audited, internal, reviewed in re.findall(pattern, source, re.DOTALL):
         rows = {}
-        for package, definition, digest, calls in re.findall(
+        signatures = {}
+        for package, definition, digest, own_params, calls in re.findall(
             r'Reviewed \{\s*definition: \("(\w+)", "(\w+)"\),\s*digest: "(\w+)",'
-            r"\s*calls: &\[(.*?)\],\s*\}",
+            r"\s*params: &\[(.*?)\],\s*calls: &\[(.*?)\],\s*\}",
             reviewed,
             re.DOTALL,
         ):
@@ -158,12 +163,14 @@ def catalog(source=None):
             if (re.sub(call_pattern, "", calls).strip(" ,\t\r\n")
                     or any(kind not in CALL_KINDS for kind, _ in parsed)):
                 raise SystemExit(f"cannot read calls for {package}.{definition}")
+            if own_params:
+                signatures[(package, definition)] = re.findall(r'"(\w+)"', own_params)
             rows[(package, definition)] = (digest, parsed)
         entries[name] = Entry(
             re.findall(r'"(\w+)"', params),
             set(re.findall(r'\("(\w+)", "(\w+)"\)', audited)),
             set(re.findall(r'\("(\w+)", "(\w+)"\)', internal)),
-            rows,
+            rows, signatures,
         )
     named = re.findall(r'^\s*name: "(\w+)",', source, re.MULTILINE)
     if sorted(named) != sorted(entries):
@@ -279,6 +286,137 @@ def dispatch_problems(entries):
         yield f"dispatch cycle: {error.args[1]}"
 
 
+# A method call can invoke a macro stored on its receiver. Match entire
+# sequences of Jinja tags, including block scope and the origin of loop
+# elements. Never enable individual constructs for all reviewed bodies.
+# Each row gives the signature, arguments requiring data checks and tags
+# (% statement, = output). Only the names of audited calls are captured.
+TAG_SEQUENCES = (
+    (("field", "type"), ("field", "type"), r"""%if type.lower().startswith('array') and field is iterable and (field is not string and field is not mapping) and field | length > 0
+%set nested_type = type.lower()[6:-1]
+%if @helper(nested_type)
+=nested_type
+%for nested_field in field
+=nested_field.strip('"').strip("'")
+=',' if not loop.last
+%endfor
+%else
+=nested_type
+=field
+%endif
+%elif type.lower() == 'json' and field is mapping
+=dbt.@wrapper(tojson(field))
+%elif @helper(type) and field is string
+=field.strip('"').strip("'")
+=type
+%else
+=field
+=type
+%endif"""),
+    (("field", "dtype"), (), r"""%if field == 'null'
+=dtype | replace("'", "\\'")
+=dtype
+%else
+=field
+=dtype
+%endif"""),
+    (("field", "type"), (), r"""%set t = type | lower
+%if t == "boolean"
+=field
+=field
+=type
+%elif t.startswith("timestamp")
+=field
+=field
+=type
+%elif t == "date"
+=field
+=field
+=type
+%elif t.startswith("decimal") or t.startswith("numeric") or t.startswith("number") or t.startswith("double") or t in ["int", "integer", "bigint", "smallint", "tinyint", "float", "real"]
+=field
+=field
+=type
+%else
+=field
+=type
+%endif"""),
+    (("field", "type"), (), r"""%if type|upper == "GEOMETRY"
+=field
+%elif type|upper == "GEOGRAPHY"
+=field
+%elif type|upper != "VARIANT"
+%set field_as_string =  dbt.@wrapper(field) if field is number else field
+=field_as_string
+=type
+%else
+=adapter.dispatch('@dispatch', 'dbt')(field, type)
+%endif"""),
+    (("field", "type"), ("field", "type"), r"""%set field_clean = field.strip('"').strip("'") if (@helper(type) and field is string) else field
+=field_clean
+=type"""),
+)
+
+
+def sequence_calls(params, body, entries):
+    tags = "\n".join(
+        "=" + m[1].strip() if m[1] is not None else "%" + m[2].strip()
+        for m in TAG.finditer(body)
+    )
+    for signature, receivers, sequence in TAG_SEQUENCES:
+        if tuple(params) != signature:
+            continue
+        pattern = re.sub(r"@\w+", lambda _: r"(\w+)", re.escape(sequence))
+        match = re.fullmatch(pattern, tags)
+        if not match:
+            continue
+        calls = {("method", receiver) for receiver in receivers}
+        for kind, target in zip(re.findall(r"@([a-z]+)", sequence), match.groups()):
+            if kind == "helper":
+                calls.add(("helper", target))
+            else:
+                arity = 1 if kind == "wrapper" else 2
+                if target not in entries or len(entries[target].params) != arity:
+                    return f"unknown target or wrong argument count for {target}"
+                calls.add(("dispatch", target))
+        return calls
+    return None
+
+
+def predicates(source):
+    block = re.search(r"const PREDICATES: .*?= &\[(.*?)\];", source, re.DOTALL).group(1)
+    row = r'\(\s*"(\w+)",\s*"(\w+)",\s*"(\w+)",\s*"([a-f0-9]{64})",?\s*\)'
+    parsed = re.findall(row, block)
+    result = {(pkg, name): (param, digest) for pkg, name, param, digest in parsed}
+    if len(result) != len(parsed) or re.sub(row, "", block).strip(" ,\t\r\n"):
+        raise SystemExit("invalid or duplicate predicate declaration")
+    return result
+
+
+def predicate_problems(entries, definitions, expected):
+    required = {
+        (package, target)
+        for entry in entries.values()
+        for (package, _), (_, calls) in entry.reviewed.items()
+        for kind, target in calls if kind == "Helper"
+    }
+    names = {name for _, name in required}
+    actual = {key for key in definitions if key[1] in names}
+    if actual != required or set(expected) != required:
+        yield f"predicate definitions differ: {sorted(actual)} vs {sorted(required)} vs {sorted(expected)}"
+    for key in sorted(actual & expected.keys()):
+        param, digest = expected[key]
+        found = definitions[key]
+        if len(found) != 1 or found[0][0] != [param]:
+            yield f"{key}: expected exactly one predicate with parameter {param}"
+            continue
+        body = found[0][1]
+        term = re.escape(param) + r"\.lower\(\)(?:\.startswith\('[a-z]+'\)| == '[a-z]+')"
+        if (hashlib.sha256(body.encode()).hexdigest() != digest
+                or not re.fullmatch(r"\s*\{\{\s*return\(" + term + "(?: or " + term + r")*\)\s*\}\}\s*", body)):
+            yield f"{key}: changed or non-boolean predicate"
+
+
 def reviewed_calls(params, body, entries=None):
     """The calls in the Jinja of a reviewed implementation, as
     `{("dbt" | "dispatch" | "unqualified", name)}`, or a problem.
@@ -288,6 +426,9 @@ def reviewed_calls(params, body, entries=None):
     setting them, and `return` one of them as the whole of a tag."""
     if {"adapter", "dbt"}.intersection(params):
         return "parameter shadows a dispatch namespace"
+    sequence = sequence_calls(params, body, entries or {})
+    if sequence is not None:
+        return sequence
     local = set()
     calls = set()
     for match in TAG.finditer(body):
@@ -378,7 +519,8 @@ def reviewed_problem(name, entry, key, body, definitions, entries=None):
     digest, declared = entry.reviewed[key]
     if hashlib.sha256(body.encode()).hexdigest() != digest:
         return "the body is not the one reviewed"
-    calls = reviewed_calls(entry.params, body, entries)
+    params = (entry.signatures or {}).get(key, entry.params)
+    calls = reviewed_calls(params, body, entries)
     if isinstance(calls, str):
         return calls
     expected = {(CALL_KINDS.get(kind, kind), callee) for kind, callee in declared}
@@ -413,6 +555,7 @@ def main(path):
     packages, definitions = bundled(checkout)
     expected_packages, entries = catalog()
     failures = list(dispatch_problems(entries))
+    failures.extend(predicate_problems(entries, definitions, predicates(CATALOG.read_text())))
     for package in sorted(packages - expected_packages):
         failures.append(f"new bundled package: {package}")
     for package in sorted(expected_packages - packages):
@@ -441,8 +584,10 @@ def main(path):
                 failures.append(f"{name}: defined {len(found)} times: {key}")
                 continue
             own_params, body = found[0]
-            if own_params != params:
-                failures.append(f"{name}: {key} takes {own_params}, not {params}")
+            signature = entry.signatures.get(key, params)
+            if (own_params != signature or len(signature) != len(params)
+                    or len(set(signature)) != len(params)):
+                failures.append(f"{name}: {key} takes {own_params}, expected {signature} with arity {len(params)}")
                 continue
             if key[1] == name:
                 problem = wrapper_problem(name, params, body)

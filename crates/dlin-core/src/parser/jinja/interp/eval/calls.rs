@@ -64,7 +64,7 @@ impl<'a> Interp<'a> {
                         // analysis could not follow is an unknown callee.
                         // Unknown data (vars, target, query results) has only
                         // data methods.
-                        if let AValue::Unknown(causes) = &receiver
+                        if let Some(causes) = receiver.causes()
                             && may_be_callable(causes)
                         {
                             self.record_used(st, causes);
@@ -150,7 +150,7 @@ impl<'a> Interp<'a> {
                                 AValue::Unknown(self.unsupported("**kwargs", span)),
                             )),
                         },
-                        AValue::Unknown(causes) => {
+                        AValue::Unknown(causes) | AValue::UnknownString(causes) => {
                             keyword.push((Arc::from("**"), AValue::Unknown(causes.clone())))
                         }
                         AValue::Known(map) if map.kind() == ValueKind::Map => {
@@ -236,7 +236,7 @@ impl<'a> Interp<'a> {
                     Ok(value)
                 }
             }
-            AValue::Unknown(causes) => {
+            AValue::Unknown(causes) | AValue::UnknownString(causes) => {
                 // The callee is chosen by an unknown value.
                 let hides_call = causes.iter().all(|reason| {
                     matches!(

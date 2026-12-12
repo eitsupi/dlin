@@ -410,7 +410,7 @@ fn widen(entry: &State, state: State, causes: &Causes) -> State {
                 .is_some_and(|before| before.same(value));
             if !unchanged {
                 let merged = match value {
-                    AValue::Unknown(c) => c.union(causes),
+                    AValue::Unknown(c) | AValue::UnknownString(c) => c.union(causes),
                     _ => causes.clone(),
                 };
                 *value = AValue::Unknown(merged);

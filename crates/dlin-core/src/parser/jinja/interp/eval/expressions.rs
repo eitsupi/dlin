@@ -8,7 +8,9 @@ impl<'a> Interp<'a> {
     pub(super) fn truth(&self, st: &State, value: &AValue, span: Span) -> Truth {
         match value {
             AValue::Known(value) => Truth::Known(value.is_true()),
-            AValue::Unknown(causes) => Truth::Unknown(causes.clone()),
+            AValue::Unknown(causes) | AValue::UnknownString(causes) => {
+                Truth::Unknown(causes.clone())
+            }
             AValue::SqlFragment { .. } | AValue::ProofDispatch(_) => {
                 Truth::Unknown(self.unsupported("SQL proof value in a condition", span))
             }
@@ -67,7 +69,7 @@ impl<'a> Interp<'a> {
         let freeze = |item: &AValue| self.freeze_at(st, item, span, depth + 1, shared);
         match value {
             AValue::Known(value) => Ok(value.clone()),
-            AValue::Unknown(causes) => Err(causes.clone()),
+            AValue::Unknown(causes) | AValue::UnknownString(causes) => Err(causes.clone()),
             AValue::SqlFragment { .. } | AValue::ProofDispatch(_) => {
                 Err(self.unsupported("SQL proof value used as data", span))
             }
@@ -350,13 +352,13 @@ impl<'a> Interp<'a> {
             }
         };
         if self.proof.is_some()
-            && (matches!(value, AValue::Unknown(_))
+            && (matches!(value, AValue::Unknown(_) | AValue::UnknownString(_))
                 || matches!(&value, AValue::Known(value) if value.is_undefined()))
         {
             return Err(Signal::ProofRejected);
         }
         if !self.var_frames.is_empty()
-            && let AValue::Unknown(causes) = &value
+            && let Some(causes) = value.causes()
             && causes
                 .iter()
                 .any(|cause| matches!(cause, DependencyReason::UnsupportedJinjaConstruct { .. }))
@@ -518,6 +520,13 @@ impl<'a> Interp<'a> {
                     AValue::Unknown(self.unsupported(format!("operator {}", op.symbol()), span))
                 }
             },
+            Err(causes)
+                if matches!(op, BinOp::Concat | BinOp::Add)
+                    && left.is_string()
+                    && right.is_string() =>
+            {
+                AValue::UnknownString(causes)
+            }
             Err(causes) => AValue::Unknown(causes),
         }
     }
@@ -682,7 +691,9 @@ impl<'a> Interp<'a> {
                 Ok(value) => AValue::Known(value),
                 Err(_) => AValue::undefined(),
             },
-            AValue::Unknown(causes) => AValue::Unknown(causes.clone()),
+            AValue::Unknown(causes) | AValue::UnknownString(causes) => {
+                AValue::Unknown(causes.clone())
+            }
             AValue::Heap(id) => match st.heap.get(id) {
                 Some(HeapObj::Namespace(attrs)) => {
                     attrs.get(name).cloned().unwrap_or_else(AValue::undefined)
@@ -813,7 +824,9 @@ impl<'a> Interp<'a> {
         match name {
             "defined" | "undefined" | "none" if !is_known => {
                 let answer = match subject {
-                    AValue::Unknown(causes) => return AValue::Unknown(causes.clone()),
+                    AValue::Unknown(causes) | AValue::UnknownString(causes) => {
+                        return AValue::Unknown(causes.clone());
+                    }
                     _ => name == "defined",
                 };
                 return AValue::Known(Value::from(answer));
@@ -898,7 +911,10 @@ impl<'a> Interp<'a> {
         }
         let positional_count = values.len() - 1;
         if (name == "default" || name == "d")
-            && !matches!(values[0], AValue::Known(_) | AValue::Unknown(_))
+            && !matches!(
+                values[0],
+                AValue::Known(_) | AValue::Unknown(_) | AValue::UnknownString(_)
+            )
         {
             // A value that is not a plain value (a container, a relation) is
             // defined. With `boolean`, a falsy one is replaced. Known inputs

@@ -179,7 +179,11 @@ impl<'a> Interp<'a> {
                     match self.freeze(st, value, span) {
                         // An unknown `**kwargs` may supply any keyword.
                         Err(causes)
-                            if key.as_ref() == "**" || matches!(value, AValue::Unknown(_)) =>
+                            if key.as_ref() == "**"
+                                || matches!(
+                                    value,
+                                    AValue::Unknown(_) | AValue::UnknownString(_)
+                                ) =>
                         {
                             unknown = Some(unknown.map_or(causes.clone(), |c| c.union(&causes)))
                         }
@@ -443,27 +447,29 @@ impl<'a> Interp<'a> {
             Builtin::RaiseCompilerError => Err(Signal::Abort),
             Builtin::DbtMacro(name) | Builtin::DbtMacroImplementation(name) => {
                 let keywords: Vec<&str> = kwargs.iter().map(|(key, _)| key.as_ref()).collect();
-                let binds = super::super::builtin_macros::lookup(name)
-                    .is_some_and(|entry| entry.binds(args.len(), &keywords));
-                if !binds {
+                let wrapper = matches!(builtin, Builtin::DbtMacro(_));
+                let Some(entry) = super::super::builtin_macros::lookup(name).filter(|entry| {
+                    if wrapper {
+                        entry.binds(args.len(), &keywords)
+                    } else {
+                        entry.binds_implementations(args.len(), &keywords)
+                    }
+                }) else {
                     let causes = self.unsupported(format!("arguments of dbt.{name}"), span);
                     self.record_used(st, &causes);
                     return Ok(AValue::Unknown(causes));
-                }
-                if matches!(builtin, Builtin::DbtMacro(_)) {
-                    // The wrapper binds its parameters and passes them on
-                    // positionally: `adapter.dispatch(name, 'dbt')(field)`.
-                    let params = super::super::builtin_macros::lookup(name)
-                        .map_or(&[][..], |entry| entry.params);
-                    let mut keywords: Vec<_> = kwargs.into_iter().collect();
-                    let mut positional = args;
-                    for param in &params[positional.len()..] {
-                        if let Some(index) =
-                            keywords.iter().position(|(key, _)| key.as_ref() == *param)
-                        {
-                            positional.push(keywords.remove(index).1);
-                        }
+                };
+                // Wrappers forward positional arguments. Normalize direct
+                // calls too, after checking every implementation signature.
+                let mut keywords: Vec<_> = kwargs.into_iter().collect();
+                let mut positional = args;
+                for param in &entry.params[positional.len()..] {
+                    if let Some(index) = keywords.iter().position(|(key, _)| key.as_ref() == *param)
+                    {
+                        positional.push(keywords.remove(index).1);
                     }
+                }
+                if wrapper {
                     return match self.resolve_dispatch(name, "dbt", span) {
                         Some(callee) => {
                             self.call_value(st, callee, positional, Vec::new(), None, call)
@@ -479,7 +485,7 @@ impl<'a> Interp<'a> {
                         }
                     };
                 }
-                if !self.bundled_calls_resolve(name) {
+                if !self.bundled_calls_resolve(st, name, &positional, span)? {
                     // An implementation may call a project macro, so the
                     // audit does not apply: the call stays unanalysed.
                     if self.proof.is_some() {
@@ -499,10 +505,7 @@ impl<'a> Interp<'a> {
                 // of dbt Fusion only. The conditions of the path are not
                 // recorded with it: they select no dependency here.
                 self.rec.add_causes(&self.bundled_macro_cause(name, span));
-                let values: Vec<AValue> = args
-                    .into_iter()
-                    .chain(kwargs.into_iter().map(|(_, value)| value))
-                    .collect();
+                let values = positional;
                 if self.proof.is_some() {
                     if values.iter().any(|value| {
                         !matches!(value, AValue::SqlFragment { .. })
@@ -520,7 +523,7 @@ impl<'a> Interp<'a> {
                     Some(format!("dbt.{name}")),
                     span,
                 );
-                Ok(AValue::Unknown(
+                Ok(AValue::UnknownString(
                     match self.freeze_all_shared(st, &values, span) {
                         Ok(_) => own,
                         Err(causes) => own.union(&causes),

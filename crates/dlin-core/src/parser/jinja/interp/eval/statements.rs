@@ -612,7 +612,7 @@ impl<'a> Interp<'a> {
                 }
             }
             Err(_) if self.proof.is_some() => return Err(Signal::ProofRejected),
-            Err(causes) => st.out.push_unknown(&causes),
+            Err(causes) => st.out.push_unknown(&causes, value.is_string()),
         }
         Ok(())
     }
