@@ -479,6 +479,20 @@ impl<'a> Interp<'a> {
                         }
                     };
                 }
+                if !self.bundled_calls_resolve(name) {
+                    // An implementation may call a project macro, so the
+                    // audit does not apply: the call stays unanalysed.
+                    if self.proof.is_some() {
+                        return Err(Signal::ProofRejected);
+                    }
+                    let causes = Causes::one(DependencyReason::UnsupportedMacroNamespace {
+                        namespace: "dbt".to_owned(),
+                        macro_name: name.to_owned(),
+                        at: self.site(span),
+                    });
+                    self.record_used(st, &causes);
+                    return Ok(AValue::Unknown(causes));
+                }
                 // An audited implementation renders its arguments into a
                 // SQL fragment that depends on the adapter. Reaching it is a
                 // reason of its own, since the audit holds for one revision

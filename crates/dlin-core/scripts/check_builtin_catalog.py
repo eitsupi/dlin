@@ -16,7 +16,18 @@ assumptions of its audit, when moving to another revision:
   nothing but `api.Column.translate_type` and `dbt.default__<name>`
   (possibly through `return`), and uses only the `join` and `length` filters
   and `if`/`else`. Anything else, such as `ref`, `builtins`, `set`,
-  `caller`, `return(field)` or calling a parameter, fails.
+  `caller`, `return(field)` or calling a parameter, fails;
+- an implementation reviewed by hand instead (`reviewed` in the catalog) has
+  the body it was reviewed with, by its SHA-256 digest, and the calls it
+  declares: `dbt.<name>` of the entry's `default__` or internal definition,
+  which must call no macro itself, and unqualified names that no bundled
+  package defines. Its Jinja may also set new local values with block `set`,
+  compute with them, and return one of them, but may not use any other name,
+  method, filter or call. That an unqualified name is not a function either
+  (`Undefined` in the catalog) is not checked here: when moving to another
+  revision, check that dbt Fusion registers no global function of that name;
+- each internal definition (`internal`), called directly by `dbt.<name>`, is
+  defined once, takes the entry's parameters and only renders them.
 
 It exits with 1 and lists the failures. Audit each one again, update the
 catalog (or drop the entry), and set FUSION_REVISION to the checkout's
@@ -25,6 +36,7 @@ arbitrary macro does.
 """
 
 import collections
+import hashlib
 import pathlib
 import re
 import subprocess
@@ -49,19 +61,31 @@ TOKEN = re.compile(
     r"|(?P<number>\d+)"
     r"|(?P<punct>[|()\[\],<>=!]))"
 )
+# A reviewed implementation may also compute with its values.
+REVIEWED_TOKEN = re.compile(
+    r"\s*(?:(?P<string>'[^'\\]*'|\"[^\"\\]*\")"
+    r"|(?P<name>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)"
+    r"|(?P<number>\d+)"
+    r"|(?P<punct>[|()\[\],<>=!+\-*/%~]))"
+)
 # What the Jinja of an implementation may name, besides its parameters.
 KEYWORDS = {"if", "else", "endif"}
 FILTERS = {"join", "length"}
+REVIEWED_KEYWORDS = KEYWORDS | {
+    "elif", "set", "endset", "not", "and", "or", "true", "false", "none",
+}
+# How each kind of declared call is written.
+CALL_KINDS = {"Dbt": "dbt", "Undefined": "unqualified"}
 
 
-def tokens(text):
+def tokens(text, pattern=TOKEN):
     """The tokens of a tag, as `(kind, value)`, with string literals unquoted;
     None if the tag holds anything else."""
     found = []
     position = 0
     text = text.strip()
     while position < len(text):
-        match = TOKEN.match(text, position)
+        match = pattern.match(text, position)
         if match is None or match.end() == position:
             return None
         kind = match.lastgroup
@@ -99,17 +123,50 @@ def bundled(checkout):
     return packages, definitions
 
 
-def catalog():
-    """The bundled packages, and each entry's parameters and audited rows."""
-    source = CATALOG.read_text()
+Entry = collections.namedtuple("Entry", "params audited internal reviewed")
+
+
+def catalog(source=None):
+    """The bundled packages, and each entry by name.
+
+    The catalog is read with regular expressions, which skip an entry or a
+    reviewed row whose layout they do not expect, such as one with a comment
+    between its fields. So the entries and reviewed rows are also counted
+    more loosely, and a mismatch fails."""
+    if source is None:
+        source = CATALOG.read_text()
     packages_block = re.search(r"BUNDLED_PACKAGES: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
     packages = set(re.findall(r'"(\w+)"', packages_block.group(1)))
     entries = {}
-    pattern = r'BuiltinMacro \{\s*name: "(\w+)",\s*params: &\[(.*?)\],(.*?)\n    \},'
-    for name, params, body in re.findall(pattern, source, re.DOTALL):
-        params = re.findall(r'"(\w+)"', params)
-        audited = set(re.findall(r'\("(\w+)", "(\w+)"\)', body))
-        entries[name] = (params, audited)
+    pattern = (
+        r'BuiltinMacro \{\s*name: "(\w+)",\s*params: &\[(.*?)\],'
+        r"\s*audited: &\[(.*?)\],\s*internal: &\[(.*?)\],\s*reviewed: &\[(.*?)\],\n    \},"
+    )
+    for name, params, audited, internal, reviewed in re.findall(pattern, source, re.DOTALL):
+        rows = {}
+        for package, definition, digest, calls in re.findall(
+            r'Reviewed \{\s*definition: \("(\w+)", "(\w+)"\),\s*digest: "(\w+)",'
+            r"\s*calls: &\[(.*?)\],\s*\}",
+            reviewed,
+            re.DOTALL,
+        ):
+            rows[(package, definition)] = (
+                digest,
+                set(re.findall(r'BundledCall::(\w+)\("(\w+)"\)', calls)),
+            )
+        entries[name] = Entry(
+            re.findall(r'"(\w+)"', params),
+            set(re.findall(r'\("(\w+)", "(\w+)"\)', audited)),
+            set(re.findall(r'\("(\w+)", "(\w+)"\)', internal)),
+            rows,
+        )
+    named = re.findall(r'^\s*name: "(\w+)",', source, re.MULTILINE)
+    if sorted(named) != sorted(entries):
+        missed = sorted(set(named) - set(entries))
+        raise SystemExit(f"cannot read the catalog entries {missed or named}")
+    reviewed_rows = len(re.findall(r"^\s*Reviewed \{", source, re.MULTILINE))
+    if reviewed_rows != sum(len(entry.reviewed) for entry in entries.values()):
+        raise SystemExit(f"cannot read every one of the {reviewed_rows} reviewed rows")
     return packages, entries
 
 
@@ -170,6 +227,115 @@ def implementation_problem(name, params, body):
     return None
 
 
+def reviewed_calls(params, body):
+    """The calls in the Jinja of a reviewed implementation, as
+    `{("dbt" | "unqualified", name)}`, or a problem.
+
+    Besides its parameters, the Jinja may name the local values it sets with
+    a block `set` of a name other than `dbt` and the parameters, after
+    setting them, and `return` one of them as the whole of a tag."""
+    local = set()
+    calls = set()
+    for match in TAG.finditer(body):
+        text = match.group(0)
+        tag = match.group(1) if match.group(1) is not None else match.group(2)
+        found = tokens(tag, REVIEWED_TOKEN)
+        if found is None:
+            return f"unexpected syntax in {text!r}"
+        if found and found[0] == ("name", "set"):
+            if match.group(2) is None or len(found) != 2 or found[1][0] != "name":
+                return f"sets other than a block in {text!r}"
+            target = found[1][1]
+            if target in params or target in REVIEWED_KEYWORDS or target == "dbt" or "." in target:
+                return f"sets {target!r} in {text!r}"
+            local.add(target)
+            continue
+        if found and found[0] == ("name", "return"):
+            if (
+                match.group(1) is None
+                or len(found) != 4
+                or found[1] != ("punct", "(")
+                or found[2][0] != "name"
+                or found[2][1] not in local
+                or found[3] != ("punct", ")")
+            ):
+                return f"returns something else in {text!r}"
+            continue
+        for index, (kind, value) in enumerate(found):
+            before = found[index - 1] if index else None
+            after = found[index + 1] if index + 1 < len(found) else None
+            called = after == ("punct", "(")
+            if kind == "punct" and value == "(" and before is not None:
+                if before[0] in ("string", "number") or before[1] in (")", "]"):
+                    return f"calls a value in {text!r}"
+            if kind != "name":
+                continue
+            if before == ("punct", "|"):
+                return f"uses the filter {value!r} in {text!r}"
+            if value.startswith("dbt.") and value.count(".") == 1 and called:
+                calls.add(("dbt", value[4:]))
+            elif "." in value or value in ("return", "set"):
+                return f"uses {value!r} in {text!r}"
+            elif value in params or value in local or value in REVIEWED_KEYWORDS:
+                if called:
+                    return f"calls {value!r} in {text!r}"
+            elif called:
+                calls.add(("unqualified", value))
+            else:
+                return f"uses {value!r} in {text!r}"
+    return calls
+
+
+def direct_targets(name, entry):
+    """The definitions a reviewed implementation may call as `dbt.<name>()`:
+    the `default__` implementation and the internal definitions, which
+    dispatch nothing."""
+    return {("dbt", f"default__{name}")} | entry.internal
+
+
+def terminal_problem(name, entry, target, body):
+    """Whether a definition called directly does more than render its
+    parameters, or calls a macro."""
+    if target in entry.reviewed:
+        return "is reviewed, so it may call a macro"
+    problem = implementation_problem(name, entry.params, body)
+    if problem:
+        return problem
+    for match in TAG.finditer(body):
+        tag = match.group(1) if match.group(1) is not None else match.group(2)
+        if re.search(r"\bdbt\.", tag):
+            return f"calls a macro in {match.group(0)!r}"
+    return None
+
+
+def reviewed_problem(name, entry, key, body, definitions):
+    digest, declared = entry.reviewed[key]
+    if hashlib.sha256(body.encode()).hexdigest() != digest:
+        return "the body is not the one reviewed"
+    calls = reviewed_calls(entry.params, body)
+    if isinstance(calls, str):
+        return calls
+    expected = {(CALL_KINDS.get(kind, kind), callee) for kind, callee in declared}
+    if calls != expected:
+        return f"calls {sorted(calls)}, not the declared {sorted(expected)}"
+    for kind, callee in sorted(declared):
+        if kind == "Dbt":
+            target = ("dbt", callee)
+            if target not in direct_targets(name, entry):
+                return f"calls dbt.{callee}, which is not a default or internal definition"
+            found = definitions.get(target, [])
+            problem = (
+                terminal_problem(name, entry, target, found[0][1])
+                if len(found) == 1
+                else "is not defined once"
+            )
+            if problem:
+                return f"dbt.{callee} {problem}"
+        if kind == "Undefined" and any(defined == callee for _, defined in definitions):
+            return f"{callee!r} is defined by a bundled package"
+    return None
+
+
 def main(path):
     checkout = pathlib.Path(path)
     revision = subprocess.run(
@@ -185,15 +351,23 @@ def main(path):
         failures.append(f"new bundled package: {package}")
     for package in sorted(expected_packages - packages):
         failures.append(f"bundled package gone: {package}")
-    for name, (params, audited) in sorted(entries.items()):
+    for name, entry in sorted(entries.items()):
+        params = entry.params
         candidates = {
             key for key in definitions if key[1] == name or key[1].endswith(f"__{name}")
         }
-        for key in sorted(candidates - audited):
+        for key in sorted(candidates - entry.audited):
             failures.append(f"{name}: not audited: {key}")
-        for key in sorted(audited - candidates):
+        for key in sorted(entry.audited - candidates):
             failures.append(f"{name}: gone: {key}")
-        for key in sorted(candidates & audited):
+        for key in sorted(set(entry.reviewed) - entry.audited):
+            failures.append(f"{name}: reviewed but not audited: {key}")
+        for key in sorted(entry.internal):
+            if key[0] != "dbt" or key in candidates:
+                failures.append(f"{name}: not an internal definition of dbt: {key}")
+            elif key not in definitions:
+                failures.append(f"{name}: gone: {key}")
+        for key in sorted((candidates & entry.audited) | (entry.internal & set(definitions))):
             found = definitions[key]
             if len(found) > 1:
                 failures.append(f"{name}: defined {len(found)} times: {key}")
@@ -204,6 +378,8 @@ def main(path):
                 continue
             if key[1] == name:
                 problem = wrapper_problem(name, params, body)
+            elif key in entry.reviewed:
+                problem = reviewed_problem(name, entry, key, body, definitions)
             else:
                 problem = implementation_problem(name, params, body)
             if problem:

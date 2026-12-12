@@ -2464,6 +2464,119 @@ fn bundled_dbt_string_macros_bind_their_arguments() {
     assert!(e.reasons.is_empty(), "{:?}", e.reasons);
 }
 
+/// The implementations of split_part compute with part_number and call
+/// other macros, which the catalog declares. The audit applies whatever
+/// part_number is.
+#[test]
+fn bundled_dbt_split_part_is_audited_for_any_part() {
+    let macros = library(&[]).with_resolution(&root_macro_resolution(), false);
+    for sql in [
+        r#"{{ dbt.split_part('col_a', "'/'", 1) }}"#,
+        r#"{{ dbt.split_part('col_a', "'/'", 0) }}"#,
+        r#"{{ dbt.split_part('col_a', "'/'", -1) }}"#,
+        r#"{{ dbt.split_part('col_a', "'/'", var('part')) }}"#,
+        r#"{{ split_part(part_number=2, delimiter_text="'/'", string_text='col_a') }}"#,
+        r#"{{ adapter.dispatch('split_part', 'dbt')('col_a', "'/'", 1) }}"#,
+    ] {
+        let e = extract_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(codes(&e), ["bundled_macro"], "{sql}: {:?}", e.reasons);
+    }
+    let e = extract_dependencies(
+        r#"{{ dbt.split_part(ref('a'), "'/'", 1) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["a"]);
+    let e = extract_dependencies(
+        r#"{{ ref(dbt.split_part('col_a', "'/'", 1)) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(codes(&e), ["bundled_macro", "runtime_value_unknown"]);
+    let e = extract_dependencies(
+        r#"{{ dbt.split_part('col_a', "'/'") }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(codes(&e), ["unsupported_jinja_construct"]);
+}
+
+/// Fabric's implementation calls abs() unqualified, which a root macro of
+/// that name would take, so the audit does not apply with one.
+#[test]
+fn bundled_dbt_split_part_needs_its_calls_to_reach_the_reviewed_ones() {
+    let macros = library(&[r#"{% macro abs(x) %}{{ ref('hidden') }}{% endmacro %}"#])
+        .with_resolution(&root_macro_resolution(), false);
+    for sql in [
+        r#"{{ dbt.split_part('col_a', "'/'", 1) }}"#,
+        r#"{{ split_part('col_a', "'/'", 1) }}"#,
+    ] {
+        let e = extract_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(codes(&e), ["unsupported_macro_namespace"], "{sql}");
+        assert!(e.reasons.iter().all(|reason| matches!(
+            reason,
+            DependencyReason::UnsupportedMacroNamespace { namespace, macro_name, .. }
+                if namespace == "dbt" && macro_name == "split_part"
+        )));
+    }
+    // The other macros of the catalog do not call abs().
+    let e = extract_dependencies("{{ dbt.right('col_a', 2) }}", &macros, &HashMap::new());
+    assert_eq!(codes(&e), ["bundled_macro"]);
+    // The arguments are still evaluated.
+    let e = extract_dependencies(
+        r#"{{ dbt.split_part(ref('a'), "'/'", -1) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["a"]);
+    assert_eq!(codes(&e), ["unsupported_macro_namespace"]);
+    // Nor with two root macros of that name.
+    let macros = library(&[
+        r#"{% macro abs(x) %}{{ x }}{% endmacro %}"#,
+        r#"{% macro abs(x) %}{{ x }}{% endmacro %}"#,
+    ])
+    .with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies(
+        r#"{{ dbt.split_part('col_a', "'/'", 1) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(codes(&e), ["unsupported_macro_namespace"]);
+    // A root default is analysed instead of the bundled implementations.
+    let macros = library(&[
+        r#"{% macro abs(x) %}{{ ref('hidden') }}{% endmacro %}"#,
+        r#"{% macro default__split_part(s, d, n) %}{{ ref('root_split') }}{% endmacro %}"#,
+    ])
+    .with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies(
+        r#"{{ dbt.split_part('col_a', "'/'", 1) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["root_split"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+/// The calls of a bundled implementation resolve from the node, a model of
+/// the root project: an abs() of an installed package is not in the way,
+/// and a root _split_part_negative does not take a direct `dbt.` call.
+#[test]
+fn bundled_dbt_split_part_resolves_its_calls_from_the_root_project() {
+    let mut macros =
+        library(&[r#"{% macro _split_part_negative(a, b, c) %}{{ ref('hidden') }}{% endmacro %}"#])
+            .with_resolution(&root_macro_resolution(), false);
+    let pkg = library(&[
+        r#"{% macro abs(x) %}{{ ref('hidden') }}{% endmacro %}"#,
+        r#"{% macro first_part(s) %}{{ dbt.split_part(s, "'/'", -1) }}{% endmacro %}"#,
+    ]);
+    macros
+        .packages
+        .insert("pkg".to_owned(), PackageLibrary::Installed(Box::new(pkg)));
+    let e = extract_dependencies(r#"{{ pkg.first_part('col_a') }}"#, &macros, &HashMap::new());
+    assert!(e.refs.is_empty());
+    assert_eq!(codes(&e), ["bundled_macro"], "{:?}", e.reasons);
+}
+
 /// The reason is recorded when an implementation runs, not when one is
 /// looked up, and without the conditions around the call, which select no
 /// dependency.
@@ -3066,6 +3179,32 @@ fn sql_proof_keeps_both_bundled_assumptions() {
         "{:?}",
         result.reasons
     );
+}
+
+/// A proof does not use the audit of a macro whose implementations may call
+/// a project macro.
+#[test]
+fn sql_proof_rejects_bundled_macros_whose_calls_reach_the_project() {
+    for (abs, expected) in [
+        ("", "bundled_macro"),
+        (
+            "{% macro abs(x) %}{{ ref('hidden') }}{% endmacro %}",
+            "unsupported_dispatch",
+        ),
+    ] {
+        let definitions = format!(
+            r#"{abs}
+{{% macro default__choose() %}}{{{{ dbt.split_part('id', "','", 1) }}}}{{% endmacro %}}
+{{% macro bigquery__choose() %}}max(id){{% endmacro %}}"#
+        );
+        let macros = library(&[&definitions]).with_resolution(&root_macro_resolution(), false);
+        let result = extract_model_dependencies(
+            r#"{{ adapter.dispatch('choose', 'root')() }}"#,
+            &macros,
+            &HashMap::new(),
+        );
+        assert_eq!(codes(&result), [expected], "{:?}", result.reasons);
+    }
 }
 
 #[test]

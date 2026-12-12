@@ -236,6 +236,14 @@ impl MacroLibrary {
             .map(|entry| entry.name)
     }
 
+    /// Whether an unqualified call of `name` from a node of the root project
+    /// finds no project macro: the root project defines none of that name,
+    /// and all of its macros are known. dbt looks such a call up in the
+    /// node's own package first, which is the root project here.
+    pub(super) fn root_leaves_unbound(&self, name: &str) -> bool {
+        !self.inventory_incomplete && !self.duplicates.contains(name) && self.get(name).is_none()
+    }
+
     /// The bundled wrapper an unqualified call of `name` reaches after the
     /// root project's macros, when the root project is known to define no
     /// macro of that name.
