@@ -13,7 +13,9 @@ impl<'a> Interp<'a> {
         span: Span,
     ) -> AValue {
         match &receiver {
-            AValue::Unknown(causes) => return AValue::Unknown(causes.clone()),
+            AValue::Unknown(causes) | AValue::UnknownString(causes) => {
+                return AValue::Unknown(causes.clone());
+            }
             AValue::Relation => return AValue::Unknown(self.relation_causes(Some(name), span)),
             AValue::Heap(id) => {
                 let id = *id;

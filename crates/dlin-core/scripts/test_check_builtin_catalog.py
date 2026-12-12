@@ -182,6 +182,69 @@ class DispatchCalls(unittest.TestCase):
         self.assertIsNotNone(problem("{% if (hidden|upper == 'X') %}x{% endif %}"))
 
 
+class MethodReviews(unittest.TestCase):
+    def setUp(self):
+        _, self.entries = check.catalog()
+        self.predicates = check.predicates(check.CATALOG.read_text())
+
+    def test_nested_calls_and_method_receivers(self):
+        # Reconstitute output vs statement tags for a negative mutation test.
+        _, _, sequence = check.TAG_SEQUENCES[0]
+        body = "".join(
+            "{{ " + line[1:] + " }}" if line.startswith("=")
+            else "{% " + line[1:] + " %}"
+            for line in sequence.splitlines()
+        ).replace("@wrapper", "string_literal").replace("@helper", "predicate")
+        params = ["field", "type"]
+        expected = {("helper", "predicate"), ("method", "field"),
+                    ("method", "type"), ("dispatch", "string_literal")}
+        self.assertEqual(check.reviewed_calls(params, body, self.entries), expected)
+        for original, replacement in (
+            ("tojson(field)", "tojson(type)"),
+            ("tojson(field)", "hidden(field)"),
+            ("nested_field.strip", "field.strip"),
+            ("nested_field in field", "nested_field in type"),
+            ("loop.last", "loop.index"),
+            ("is iterable", "is callable"),
+            ("type.lower()", "type.upper()"),
+            ("dbt.string_literal", "dbt.cast"),
+            ("[6:-1]", "[0:]"),
+        ):
+            self.assertIn(original, body)
+            self.assertIsInstance(check.reviewed_calls(
+                params, body.replace(original, replacement), self.entries
+            ), str, original)
+
+    def test_predicate_inventory_and_boolean_body(self):
+        body = "{{ return(type.lower().startswith('array') or type.lower() == 'geography') }}"
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        expected = {key: ("type", digest) for key in self.predicates}
+        definitions = {key: [(["type"], body)] for key in expected}
+        self.assertEqual(len(expected), 3)
+        issues = lambda: list(check.predicate_problems(self.entries, definitions, expected))
+        self.assertEqual(issues(), [])
+        key = next(iter(expected))
+        definitions[("other", key[1])] = definitions[key]
+        self.assertTrue(issues())
+        del definitions[("other", key[1])]
+        del definitions[key]
+        self.assertTrue(issues())
+        definitions[key] = [(["different"], body)]
+        self.assertTrue(issues())
+        changed = "{{ return(ref('hidden')) }}"
+        definitions[key] = [(["type"], changed)]
+        expected[key] = ("type", hashlib.sha256(changed.encode()).hexdigest())
+        self.assertTrue(issues())
+
+    def test_signature_is_specific_to_the_definition(self):
+        entry = self.entries["safe_cast"]
+        self.assertEqual(entry.params, ["field", "type"])
+        self.assertEqual(entry.signatures, {
+            ("dbt_clickhouse", "clickhouse__safe_cast"): ["field", "dtype"]
+        })
+        self.assertIsInstance(check.reviewed_calls(["field", "type"], "{{ field.strip() }}"), str)
+
+
 class CatalogReading(unittest.TestCase):
     def test_reads_every_entry_and_reviewed_row(self):
         _, entries = check.catalog()

@@ -49,8 +49,7 @@ const BUNDLED_PACKAGES: &[&str] = &[
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BuiltinMacro {
     pub(crate) name: &'static str,
-    /// The parameters of the wrapper and of every implementation, all
-    /// required.
+    /// Required wrapper parameters, passed positionally to implementations.
     pub(crate) params: &'static [&'static str],
     /// The audited definitions, as `(package, name)`: the wrapper and every
     /// `<prefix>__<name>` implementation. The check script reads these rows.
@@ -71,6 +70,8 @@ pub(super) struct Reviewed {
     pub(super) definition: (&'static str, &'static str),
     /// The SHA-256 digest of the body that was reviewed.
     pub(super) digest: &'static str,
+    /// Nonempty only when the implementation renames wrapper parameters.
+    pub(super) params: &'static [&'static str],
     pub(super) calls: &'static [BundledCall],
 }
 
@@ -86,10 +87,36 @@ pub(crate) enum BundledCall {
     /// of that name if there is one, and fails otherwise.
     Undefined(&'static str),
     /// A bundled wrapper or an explicit dispatch in the dbt namespace.
-    #[cfg_attr(not(test), allow(dead_code))]
-    // Only test callers until the first consumer is audited.
     Dispatch(&'static str),
+    /// A non-dispatching predicate supplied by the adapter.
+    Helper(&'static str),
+    /// A method may run on this argument or an element of it.
+    Method(&'static str),
 }
+
+/// Predicate definitions checked by the catalog script, never SQL wrappers.
+/// Each row records the package, name, sole parameter and SHA-256 digest.
+#[cfg(test)]
+const PREDICATES: &[(&str, &str, &str, &str)] = &[
+    (
+        "dbt_bigquery",
+        "cast_from_string_unsupported_for",
+        "type",
+        "82e155fd4238efae6c4f50e5dda3cc146273069134889ddd40099d9771ed97e5",
+    ),
+    (
+        "dbt_fabricspark",
+        "cast_from_string_unsupported_for",
+        "type",
+        "c3420f11b3117fbc71848b80580512bc52bc6488b82c207c0ec643dc83f6e476",
+    ),
+    (
+        "dbt_spark",
+        "cast_from_string_unsupported_for",
+        "type",
+        "c3420f11b3117fbc71848b80580512bc52bc6488b82c207c0ec643dc83f6e476",
+    ),
+];
 
 /// Only reachable when checking calls made by audited implementations.
 /// Keep these out of public wrapper, global and explicit dispatch lookup.
@@ -106,6 +133,7 @@ const AUDIT_ONLY: &[BuiltinMacro] = &[
         reviewed: &[Reviewed {
             definition: ("dbt_snowflake", "snowflake__cast"),
             digest: "668ad6ab0635e8ff13c5d687c8e39dcdeeff25cc8aa779ed2372425342ef550e",
+            params: &[],
             calls: &[],
         }],
     },
@@ -203,6 +231,77 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
         reviewed: &[],
     },
     BuiltinMacro {
+        name: "safe_cast",
+        params: &["field", "type"],
+        audited: &[
+            ("dbt", "default__safe_cast"),
+            ("dbt", "safe_cast"),
+            ("dbt_bigquery", "bigquery__safe_cast"),
+            ("dbt_clickhouse", "clickhouse__safe_cast"),
+            ("dbt_exasol", "exasol__safe_cast"),
+            ("dbt_fabric", "fabric__safe_cast"),
+            ("dbt_fabricspark", "fabricspark__safe_cast"),
+            ("dbt_salesforce", "salesforce__safe_cast"),
+            ("dbt_snowflake", "snowflake__safe_cast"),
+            ("dbt_spark", "spark__safe_cast"),
+        ],
+        internal: &[],
+        reviewed: &[
+            Reviewed {
+                definition: ("dbt_bigquery", "bigquery__safe_cast"),
+                digest: "c2e6b199b25fdcc91f4ca017d97f367f1110b2224f540c651301ad130a02814f",
+                params: &[],
+                calls: &[
+                    BundledCall::Helper("cast_from_string_unsupported_for"),
+                    BundledCall::Method("field"),
+                    BundledCall::Method("type"),
+                    BundledCall::Dispatch("string_literal"),
+                ],
+            },
+            Reviewed {
+                definition: ("dbt_clickhouse", "clickhouse__safe_cast"),
+                digest: "2a0630641904dd7911f3db250a8b2e11cbd0da60bb9c437e1732e2616e9cc802",
+                params: &["field", "dtype"],
+                calls: &[],
+            },
+            Reviewed {
+                definition: ("dbt_exasol", "exasol__safe_cast"),
+                digest: "395cf631577a1e3f5fdd04707b1c599622b20b9f9e28240b9dfba40a295810bf",
+                params: &[],
+                calls: &[],
+            },
+            Reviewed {
+                definition: ("dbt_fabricspark", "fabricspark__safe_cast"),
+                digest: "084b8df396c512227fc4d667db1a3a900aeb56b7810eb25e37a122e428491a4b",
+                params: &[],
+                calls: &[
+                    BundledCall::Helper("cast_from_string_unsupported_for"),
+                    BundledCall::Method("field"),
+                    BundledCall::Method("type"),
+                ],
+            },
+            Reviewed {
+                definition: ("dbt_snowflake", "snowflake__safe_cast"),
+                digest: "ce04ed3d5a86e9d3af1509fe9b40916be987dd50e890b6ff99cbc22328b31d9b",
+                params: &[],
+                calls: &[
+                    BundledCall::Dispatch("string_literal"),
+                    BundledCall::Dispatch("cast"),
+                ],
+            },
+            Reviewed {
+                definition: ("dbt_spark", "spark__safe_cast"),
+                digest: "084b8df396c512227fc4d667db1a3a900aeb56b7810eb25e37a122e428491a4b",
+                params: &[],
+                calls: &[
+                    BundledCall::Helper("cast_from_string_unsupported_for"),
+                    BundledCall::Method("field"),
+                    BundledCall::Method("type"),
+                ],
+            },
+        ],
+    },
+    BuiltinMacro {
         name: "split_part",
         params: &["string_text", "delimiter_text", "part_number"],
         audited: &[
@@ -225,6 +324,7 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             Reviewed {
                 definition: ("dbt_bigquery", "bigquery__split_part"),
                 digest: "e07aee2c854cdf92c88a9b932a8bf6a64f1bf22a1327b82497aad91ebf9c92a9",
+                params: &[],
                 calls: &[],
             },
             // Set blocks for the escaped delimiter and the result, which it
@@ -232,6 +332,7 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             Reviewed {
                 definition: ("dbt_databricks", "databricks__split_part"),
                 digest: "6a94edf4e96f91160e9ccc8b7d0d1a1b8c0c85892a44ee12eb444dee23a717b4",
+                params: &[],
                 calls: &[],
             },
             // abs() is only a filter in dbt Fusion, so calling it fails
@@ -239,16 +340,19 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             Reviewed {
                 definition: ("dbt_fabric", "fabric__split_part"),
                 digest: "ada2b8e52130f2236899cd58a45ac729673c54772ed432d78f4b6c7e19d660eb",
+                params: &[],
                 calls: &[BundledCall::Undefined("abs")],
             },
             Reviewed {
                 definition: ("dbt_fabricspark", "fabricspark__split_part"),
                 digest: "56fa311e7e829a4163f617766ef5fa3e8efb40f49f471aad884d03fa4b6a324c",
+                params: &[],
                 calls: &[],
             },
             Reviewed {
                 definition: ("dbt_postgres", "postgres__split_part"),
                 digest: "42c5d113aa3e020d14a632d93651e7010a75211daec0d9c0f4152dc018e2a707",
+                params: &[],
                 calls: &[
                     BundledCall::Dbt("_split_part_negative"),
                     BundledCall::Dbt("default__split_part"),
@@ -257,6 +361,7 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             Reviewed {
                 definition: ("dbt_redshift", "redshift__split_part"),
                 digest: "42c5d113aa3e020d14a632d93651e7010a75211daec0d9c0f4152dc018e2a707",
+                params: &[],
                 calls: &[
                     BundledCall::Dbt("_split_part_negative"),
                     BundledCall::Dbt("default__split_part"),
@@ -265,6 +370,7 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
             Reviewed {
                 definition: ("dbt_spark", "spark__split_part"),
                 digest: "56fa311e7e829a4163f617766ef5fa3e8efb40f49f471aad884d03fa4b6a324c",
+                params: &[],
                 calls: &[],
             },
         ],
@@ -342,10 +448,21 @@ pub(crate) fn lookup(name: &str) -> Option<&'static BuiltinMacro> {
 impl BuiltinMacro {
     /// Whether the arguments bind every parameter exactly once.
     pub(crate) fn binds(&self, positional: usize, keywords: &[&str]) -> bool {
-        positional <= self.params.len()
-            && positional + keywords.len() == self.params.len()
+        Self::binds_params(self.params, positional, keywords)
+    }
+
+    pub(super) fn binds_implementations(&self, positional: usize, keywords: &[&str]) -> bool {
+        self.binds(positional, keywords)
+            && self.reviewed.iter().all(|row| {
+                row.params.is_empty() || Self::binds_params(row.params, positional, keywords)
+            })
+    }
+
+    fn binds_params(params: &[&str], positional: usize, keywords: &[&str]) -> bool {
+        positional <= params.len()
+            && positional + keywords.len() == params.len()
             && keywords.iter().enumerate().all(|(index, keyword)| {
-                self.params[positional..].contains(keyword) && !keywords[..index].contains(keyword)
+                params[positional..].contains(keyword) && !keywords[..index].contains(keyword)
             })
     }
 }
@@ -378,6 +495,14 @@ mod tests {
                 assert!(entry.audited.contains(&reviewed.definition), "{entry:?}");
                 assert_eq!(reviewed.digest.len(), 64);
                 for call in reviewed.calls {
+                    if let BundledCall::Helper(name) = call {
+                        assert!(
+                            PREDICATES
+                                .iter()
+                                .any(|(owner, helper, _, _)| *owner == reviewed.definition.0
+                                    && helper == name)
+                        );
+                    }
                     // A direct call reaches a definition that dispatches
                     // nothing, not the wrapper.
                     if let BundledCall::Dbt(name) = call {

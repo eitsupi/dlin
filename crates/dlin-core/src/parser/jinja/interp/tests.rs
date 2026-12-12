@@ -3231,7 +3231,12 @@ fn sql_proof_does_not_assume_correlated_adapter_choices() {
 #[test]
 fn audit_only_dispatch_targets_are_not_public_builtins() {
     let macros = library(&[]).with_resolution(&root_macro_resolution(), false);
-    for name in ["cast", "string_literal", "future_macro"] {
+    for name in [
+        "cast",
+        "string_literal",
+        "cast_from_string_unsupported_for",
+        "future_macro",
+    ] {
         assert!(builtin_macros::lookup(name).is_none());
         assert!(macros.bundled_global(name).is_none());
         assert!(macros.namespace_member("dbt", name).is_err());
@@ -3246,22 +3251,19 @@ fn audit_only_dispatch_targets_are_not_public_builtins() {
 #[test]
 fn reviewed_dispatch_requires_a_common_audited_target() {
     use builtin_macros::BundledCall::Dispatch;
-    let choose = r#"{% macro default__choose() %}{{ dbt.right('id', 1) }}{% endmacro %}
+    let choose = r#"{% macro default__choose() %}{{ dbt.safe_cast('id', dbt.type_string()) }}{% endmacro %}
                      {% macro bigquery__choose() %}max(id){% endmacro %}"#;
     let project = |files: &[&str], resolution: &crate::parser::project::MacroResolution| {
         let mut macros = library(files).with_resolution(resolution, false);
         macros.package_namespaces_complete = true;
         macros
     };
-    let check = |mut macros: MacroLibrary, accepted: bool| {
-        if macros.test_calls.is_empty() {
-            macros.test_calls = &[
-                ("right", Dispatch("cast")),
-                ("right", Dispatch("string_literal")),
-                ("cast", Dispatch("string_literal")),
-            ];
-        }
-        let direct = extract_dependencies(r#"{{ dbt.right('id', 1) }}"#, &macros, &HashMap::new());
+    let check = |macros: MacroLibrary, accepted: bool| {
+        let direct = extract_dependencies(
+            r#"{{ dbt.safe_cast('id', dbt.type_string()) }}"#,
+            &macros,
+            &HashMap::new(),
+        );
         let proof = extract_model_dependencies(
             r#"{{ adapter.dispatch('choose', 'root')() }}"#,
             &macros,
@@ -3271,7 +3273,10 @@ fn reviewed_dispatch_requires_a_common_audited_target() {
             assert_eq!(codes(&direct), ["bundled_macro"]);
             assert_eq!(codes(&proof), ["bundled_macro"]);
         } else {
-            assert_eq!(codes(&direct), ["unsupported_macro_namespace"]);
+            assert_eq!(
+                codes(&direct),
+                ["bundled_macro", "unsupported_macro_namespace"]
+            );
             assert_eq!(codes(&proof), ["unsupported_dispatch"]);
         }
     };
@@ -3282,13 +3287,13 @@ fn reviewed_dispatch_requires_a_common_audited_target() {
     for replacement in [
         r#"{% macro default__cast(f,t) %}{{ ref('hidden') }}{% endmacro %}"#,
         r#"{% macro default__string_literal(v) %}{{ ref('hidden') }}{% endmacro %}"#,
+        r#"{% macro cast_from_string_unsupported_for(t) %}{{ ref('hidden') }}{% endmacro %}"#,
         r#"{% macro custom__cast(f,t) %}{{ ref('hidden') }}{% endmacro %}"#,
     ] {
         check(project(&[choose, replacement], &root), false);
     }
     let mut cycle = project(&[choose], &root);
     cycle.test_calls = &[
-        ("right", Dispatch("cast")),
         ("cast", Dispatch("string_literal")),
         ("string_literal", Dispatch("cast")),
     ];
@@ -3312,4 +3317,136 @@ fn reviewed_dispatch_requires_a_common_audited_target() {
         .packages
         .insert("pkg".to_owned(), PackageLibrary::Incomplete);
     assert!(incomplete.audit_dispatch("cast").is_none());
+}
+
+#[test]
+fn audited_methods_require_data_and_preserve_string_evidence() {
+    let mut macros = library(&[
+        r#"{% macro hidden(x='') %}{{ ref('leaf') }}string{% endmacro %}
+        {% macro rendered() %}{{ dbt.type_string() }}{% endmacro %}
+        {% macro returned() %}{{ return({'lower': hidden}) }}{% endmacro %}"#,
+    ])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    for sql in [
+        r#"{{ dbt.safe_cast('x', dbt.type_string()) }}"#,
+        r#"{{ dbt.safe_cast(type='json', field={'key': [1, 2]}) }}"#,
+        r#"{{ dbt.safe_cast(['x', 'y'], 'array<geography>') }}"#,
+        r#"{% set t %}{% if var('v') %}x{% else %}y{% endif %}{% endset %}{{ dbt.safe_cast('x', t) }}"#,
+        r#"{{ dbt.safe_cast(42, 'VARIANT') }}"#,
+        r#"{{ dbt.safe_cast(3, 'string') }}"#,
+        r#"{{ adapter.dispatch('safe_cast','dbt')('x', 'string') }}"#,
+        r#"{% set t = dbt.type_string() %}{{ dbt.safe_cast('x', t ~ 'suffix') }}"#,
+        r#"{% set t %}prefix{{ rendered() }}{% endset %}{{ dbt.safe_cast('x', t) }}"#,
+        r#"{{ dbt.safe_cast('x', dbt.type_string() if var('v') else 'string') }}"#,
+        r#"{{ dbt.safe_cast('x', 'a' if var('v') else 'b') }}"#,
+        r#"{% if var('v') %}{% set t = 'a' %}{% else %}{% set t = dbt.type_string() %}{% endif %}{{ dbt.safe_cast('x', t) }}"#,
+    ] {
+        let e = extract_model_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(codes(&e), ["bundled_macro"], "{sql}: {:?}", e.reasons);
+        assert!(e.reasons.iter().any(|r| matches!(r, DependencyReason::BundledMacro{macro_name,..} if macro_name=="safe_cast")));
+    }
+    for sql in [
+        r#"{{ dbt.safe_cast('x', {'lower':hidden}) }}"#,
+        r#"{{ dbt.safe_cast([{'strip':hidden}], 'array<geography>') }}"#,
+        r#"{{ dbt.safe_cast('x', returned()) }}"#,
+        r#"{{ dbt.safe_cast('x', var('missing')) }}"#,
+        r#"{{ dbt.safe_cast('x', dbt.type_string() if var('v') else {'lower':hidden}) }}"#,
+        r#"{{ dbt.safe_cast('x', 'a' if var('v') else {'lower':hidden}) }}"#,
+        r#"{% set t = [] %}{% do t.append(t) %}{{ dbt.safe_cast(t, 'array<geography>') }}"#,
+        r#"{% set t = [] %}{% set alias=t %}{% do alias.append({'strip':hidden}) %}{{ dbt.safe_cast(t, 'array<geography>') }}"#,
+    ] {
+        let e = extract_model_dependencies(sql, &macros, &HashMap::new());
+        assert!(
+            codes(&e).contains(&"unsupported_macro_namespace"),
+            "{sql}: {:?}",
+            e.reasons
+        );
+        assert!(!e.reasons.iter().any(|r| matches!(r, DependencyReason::BundledMacro{macro_name,..} if macro_name=="safe_cast")));
+    }
+    for sql in [
+        r#"{{ adapter.dispatch('safe_cast', 'dbt')('x', type='string') }}"#,
+        r#"{{ adapter.dispatch('safe_cast', 'dbt')(field='x', dtype='string') }}"#,
+        r#"{{ dbt.safe_cast(field='x', dtype='string') }}"#,
+        r#"{{ dbt.safe_cast('x') }}"#,
+    ] {
+        let e = extract_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(codes(&e), ["unsupported_jinja_construct"], "{sql}");
+    }
+    let e = extract_dependencies(
+        r#"{{ ref(dbt.safe_cast('x', 'string')) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(codes(&e), ["bundled_macro", "runtime_value_unknown"]);
+    let e = extract_dependencies(
+        r#"{{ dbt.safe_cast(ref('input'), 'string') }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["input"]);
+}
+
+#[test]
+fn proof_rejects_callable_method_receivers_in_captured_arguments() {
+    let mut macros = library(&[
+        r#"{% macro hidden(x='') %}{{ ref('leaf') }}string{% endmacro %}
+        {% macro default__choose() %}a{% endmacro %}
+        {% macro bigquery__choose() %}b{% endmacro %}"#,
+    ])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    for (sql, accepted) in [
+        (
+            r#"{{ dbt.safe_cast('x', dbt.type_string()) ~ adapter.dispatch('choose','root')() }}"#,
+            true,
+        ),
+        (
+            r#"{% set t={'lower':hidden} %}{{ dbt.safe_cast('x', t) ~ adapter.dispatch('choose','root')() }}"#,
+            false,
+        ),
+        (
+            r#"{% set t=[{'strip':hidden}] %}{{ dbt.safe_cast(t, 'array<geography>') ~ adapter.dispatch('choose','root')() }}"#,
+            false,
+        ),
+    ] {
+        let e = extract_model_dependencies(sql, &macros, &HashMap::new());
+        if accepted {
+            assert_eq!(codes(&e), ["bundled_macro"]);
+        } else {
+            assert_eq!(
+                codes(&e),
+                ["unsupported_dispatch", "unsupported_macro_namespace"]
+            );
+        }
+    }
+}
+
+#[test]
+fn outer_override_and_returned_value_keep_their_own_effects() {
+    let mut macros = library(&[
+        r#"{% macro default__safe_cast(f,t) %}{{ ref('visible') }}{% endmacro %}"#,
+        r#"{% macro default__cast(f,t) %}{{ ref('other') }}{% endmacro %}"#,
+    ])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    let e = extract_dependencies(
+        r#"{{ dbt.safe_cast(type='string',field='x') }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["visible"]);
+    assert!(e.reasons.is_empty());
+    let mut macros = library(&[
+        r#"{% macro default__type_string() %}{{ return({'lower': hidden}) }}{% endmacro %}"#,
+        r#"{% macro hidden() %}{{ ref('hidden') }}{% endmacro %}"#,
+    ])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    let e = extract_dependencies(
+        r#"{{ dbt.safe_cast('x',dbt.type_string()) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(codes(&e), ["unsupported_macro_namespace"]);
 }
