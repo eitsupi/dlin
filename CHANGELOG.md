@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.4.0] - 2026-12-12
+
+### Breaking Changes
+
+- MCP tools now reject unknown arguments. If you supply `arguments`, pass a JSON object containing only keys declared by the tool (#318)
+- In `dlin-core`, pass the project directory to `DbtProject::macro_resolution` and a `&GapAcceptance` as the second argument to the impact rendering functions. Use `&GapAcceptance::default()` to accept no gaps. Update exhaustive matches on dependency reasons, reason codes and project gaps for the new package and bundled macro variants (#314, #318, #319, #329)
+
+### Features
+
+- SQL mode now follows qualified calls and `adapter.dispatch()` into installed dbt packages, including `ref()` and `source()` calls inside their macros. Run `dbt deps` to install missing packages. Diagnostics distinguish missing packages from macros that could not be resolved in an installed package (#314, #315)
+- Resolve dispatches across adapters when the implementations are equivalent or when every candidate only emits SQL without adding dependencies. This covers calls such as `dbt_date.convert_timezone()` in model SQL (#323, #325)
+- Use repeatable `dlin impact --accept-gap CODE:NAMESPACE` rules in SQL mode to allow reviewed gaps in CI. CLI JSON reports include `policy.acceptable`, `policy.unaccepted_gaps` and `proves_no_impact`. Accepting gaps leaves the exploration incomplete and does not prove that no nodes are affected (#318)
+- Accept audited dbt macros such as `dbt.type_string()`, `dbt.split_part()` and `dbt.safe_cast()` with `--accept-gap bundled_macro:dbt` while keeping unknown `dbt.*` calls unaccepted. Use `--accept-gap bundled_dispatch_assumption:dbt` separately for dispatches that rely on the absence of a higher-priority bundled implementation (#319, #329, #330, #331, #333, #334)
+
+### Bug Fixes
+
+- Keep macro files available for dependency analysis when they contain materialization blocks, conditional `do` expressions or Unicode whitespace between Jinja tokens (#317)
+- Resolve dispatches into undeclared namespaces to the root project's `default__` macro when no higher-priority implementation applies (#322)
+- Avoid reporting a runtime condition as a gap when the same dependency was already read on every path. Preserve conditions that can skip a later dependency through an early return, `break` or `continue` (#326, #328)
+
+### Performance
+
+- Speed up SQL analysis of models that call `ref()` or `source()` for many distinct targets (#327)
+
 ## [0.3.0] - 2026-11-24
 
 ### Breaking Changes
