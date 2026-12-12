@@ -354,7 +354,7 @@ impl<'a> Interp<'a> {
 
     pub(super) fn exec_known_loop(
         &mut self,
-        st: State,
+        mut st: State,
         target: &Target,
         items: Vec<AValue>,
         filter: Option<&Expr>,
@@ -390,6 +390,8 @@ impl<'a> Interp<'a> {
                     filter.span,
                 );
             }
+            // The filter runs for every item, whether or not it passes.
+            st.accepted = probe.accepted.clone();
             match self.truth(&probe, &value, filter.span) {
                 Truth::Known(true) => passing.push((item.clone(), None)),
                 Truth::Known(false) => {}

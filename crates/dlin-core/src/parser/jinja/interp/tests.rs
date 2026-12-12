@@ -380,6 +380,16 @@ fn dependency_accepted_in_a_loop_of_unknown_length_is_not_repeated() {
 }
 
 #[test]
+fn dependency_accepted_in_a_known_loop_filter_is_repeated() {
+    let e = extract(
+        r#"{% for s in ['x', 'y'] if ref('a') %}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["a"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
 fn macro_sees_what_its_caller_accepted() {
     let e = extract_with(
         r#"{{ ref('a') }}{{ m() }}"#,
