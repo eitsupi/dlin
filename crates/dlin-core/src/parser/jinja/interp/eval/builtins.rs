@@ -533,7 +533,12 @@ impl<'a> Interp<'a> {
         if resolution.assumes_bundled_absence
             && let AValue::Macro(target) = &mut callee
         {
-            target.dispatch_assumptions = Some(self.bundled_macro_cause(name, span));
+            target.dispatch_assumptions =
+                Some(Causes::one(DependencyReason::BundledDispatchAssumption {
+                    namespace: "dbt".to_owned(),
+                    macro_name: name.to_owned(),
+                    at: self.site(span),
+                }));
         }
         // The audited dbt wrappers can also dispatch to project overrides.
         // Check those implementations under the same restrictions as explicit dispatch.

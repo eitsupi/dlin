@@ -206,11 +206,20 @@ pub enum DependencyReason<L> {
         macro_name: String,
         at: L,
     },
-    /// A call whose dependency result depends on the bundled macros of a
-    /// fixed dbt Fusion revision, either through an audited implementation
-    /// or through the absence of a higher-priority bundled registration.
-    /// The namespace is always `dbt` and the macro is the name being resolved.
+    /// A call that reaches an implementation dbt bundles, audited at a fixed
+    /// dbt Fusion revision. The namespace is always `dbt` and the macro is
+    /// the name being resolved.
     BundledMacro {
+        namespace: String,
+        #[serde(rename = "macro")]
+        macro_name: String,
+        at: L,
+    },
+    /// A call to a project macro that a dispatch selected because the
+    /// bundled macros of a fixed dbt Fusion revision register no
+    /// higher-priority implementation. The namespace is always `dbt` and the
+    /// macro is the name being dispatched.
+    BundledDispatchAssumption {
         namespace: String,
         #[serde(rename = "macro")]
         macro_name: String,
@@ -326,6 +335,7 @@ pub enum DependencyReasonCode {
     UnsupportedDispatch,
     UnsupportedMacroNamespace,
     BundledMacro,
+    BundledDispatchAssumption,
     PackageNotInstalled,
     PackageMacroUnavailable,
     UnresolvedCall,
@@ -353,6 +363,7 @@ impl DependencyReasonCode {
         Self::UnsupportedDispatch,
         Self::UnsupportedMacroNamespace,
         Self::BundledMacro,
+        Self::BundledDispatchAssumption,
         Self::PackageNotInstalled,
         Self::PackageMacroUnavailable,
         Self::UnresolvedCall,
@@ -379,6 +390,7 @@ impl DependencyReasonCode {
             Self::UnsupportedDispatch => "unsupported_dispatch",
             Self::UnsupportedMacroNamespace => "unsupported_macro_namespace",
             Self::BundledMacro => "bundled_macro",
+            Self::BundledDispatchAssumption => "bundled_dispatch_assumption",
             Self::PackageNotInstalled => "package_not_installed",
             Self::PackageMacroUnavailable => "package_macro_unavailable",
             Self::UnresolvedCall => "unresolved_call",
@@ -422,6 +434,9 @@ impl<L> DependencyReason<L> {
                 DependencyReasonCode::UnsupportedMacroNamespace
             }
             Self::BundledMacro { .. } => DependencyReasonCode::BundledMacro,
+            Self::BundledDispatchAssumption { .. } => {
+                DependencyReasonCode::BundledDispatchAssumption
+            }
             Self::PackageNotInstalled { .. } => DependencyReasonCode::PackageNotInstalled,
             Self::PackageMacroUnavailable { .. } => DependencyReasonCode::PackageMacroUnavailable,
             Self::UnresolvedCall { .. } => DependencyReasonCode::UnresolvedCall,
@@ -454,6 +469,7 @@ impl<L> DependencyReason<L> {
         match self {
             Self::UnsupportedMacroNamespace { namespace, .. }
             | Self::BundledMacro { namespace, .. }
+            | Self::BundledDispatchAssumption { namespace, .. }
             | Self::PackageNotInstalled { namespace, .. }
             | Self::PackageMacroUnavailable { namespace, .. } => Some(namespace),
             Self::UnsupportedDispatch { namespace, .. } => namespace.as_deref(),
@@ -471,6 +487,7 @@ impl<L> DependencyReason<L> {
             | Self::UnsupportedDispatch { at, .. }
             | Self::UnsupportedMacroNamespace { at, .. }
             | Self::BundledMacro { at, .. }
+            | Self::BundledDispatchAssumption { at, .. }
             | Self::PackageNotInstalled { at, .. }
             | Self::PackageMacroUnavailable { at, .. }
             | Self::UnresolvedCall { at, .. }
@@ -534,6 +551,15 @@ impl<L> DependencyReason<L> {
                 macro_name,
                 at,
             } => R::BundledMacro {
+                namespace,
+                macro_name,
+                at: f(at),
+            },
+            R::BundledDispatchAssumption {
+                namespace,
+                macro_name,
+                at,
+            } => R::BundledDispatchAssumption {
                 namespace,
                 macro_name,
                 at: f(at),

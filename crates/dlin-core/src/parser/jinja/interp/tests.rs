@@ -2573,7 +2573,7 @@ fn dispatch_merges_identical_implementations_within_one_package() {
         &HashMap::new(),
     );
     assert_eq!(ref_names(&extracted), ["upstream"]);
-    assert_eq!(codes(&extracted), ["bundled_macro"]);
+    assert_eq!(codes(&extracted), ["bundled_dispatch_assumption"]);
 }
 
 #[test]
@@ -2685,7 +2685,7 @@ fn dispatch_assumptions_follow_the_callable_until_invocation() {
         &HashMap::new(),
     );
     assert!(result.refs.is_empty());
-    assert_eq!(codes(&result), ["bundled_macro"]);
+    assert_eq!(codes(&result), ["bundled_dispatch_assumption"]);
 
     let result = extract_dependencies(
         r#"{% set pick = adapter.dispatch('choose', 'other') %}
@@ -2696,7 +2696,7 @@ fn dispatch_assumptions_follow_the_callable_until_invocation() {
     assert_eq!(ref_names(&result), ["upstream"]);
     assert!(matches!(
         &result.reasons[..],
-        [DependencyReason::BundledMacro { macro_name, at, .. }]
+        [DependencyReason::BundledDispatchAssumption { macro_name, at, .. }]
             if macro_name == "choose"
                 && at.line == Some(1)
                 && at.expr.as_deref() == Some(r#"adapter.dispatch('choose', 'other')"#)
@@ -2727,7 +2727,7 @@ fn dispatched_defaults_keep_the_assumption_when_they_register_dependencies() {
     ] {
         let result = extract_dependencies(sql, &macros, &HashMap::new());
         assert_eq!(ref_names(&result), ["upstream"]);
-        assert_eq!(codes(&result), ["bundled_macro"]);
+        assert_eq!(codes(&result), ["bundled_dispatch_assumption"]);
     }
 }
 
@@ -2748,7 +2748,7 @@ fn merging_the_same_dispatched_callable_preserves_its_assumptions() {
         &HashMap::new(),
     );
     assert_eq!(ref_names(&result), ["upstream"]);
-    assert_eq!(codes(&result), ["bundled_macro"]);
+    assert_eq!(codes(&result), ["bundled_dispatch_assumption"]);
     assert_eq!(result.reasons.len(), 2);
 }
 
@@ -2784,7 +2784,7 @@ fn dispatch_needs_complete_package_namespaces_to_skip_dbt() {
         &HashMap::new(),
     );
     assert_eq!(ref_names(&called), ["upstream"]);
-    assert_eq!(codes(&called), ["bundled_macro"]);
+    assert_eq!(codes(&called), ["bundled_dispatch_assumption"]);
 }
 
 #[test]
@@ -2982,7 +2982,7 @@ fn sql_proof_requires_a_safe_fallback_and_covers_unlisted_prefixes() {
 fn sql_proof_keeps_bundled_absence_and_rejects_aborting_defaults() {
     let sql = r#"{{ adapter.dispatch('choose', 'other')() }}"#;
     for (params, expected) in [
-        ("", "bundled_macro"),
+        ("", "bundled_dispatch_assumption"),
         (
             "x=exceptions.raise_compiler_error('stop')",
             "unsupported_dispatch",
@@ -2996,6 +2996,29 @@ fn sql_proof_keeps_bundled_absence_and_rejects_aborting_defaults() {
         let result = extract_model_dependencies(sql, &macros, &HashMap::new());
         assert_eq!(codes(&result), [expected]);
     }
+}
+
+/// A proof whose candidates rely on both assumptions about the bundled
+/// macros keeps a reason for each.
+#[test]
+fn sql_proof_keeps_both_bundled_assumptions() {
+    let mut macros = library(&[r#"
+{% macro default__choose() %}cast(id as {{ dbt.type_string() }}){% endmacro %}
+{% macro bigquery__choose() %}max(id){% endmacro %}
+"#])
+    .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    let result = extract_model_dependencies(
+        r#"{{ adapter.dispatch('choose', 'other')() }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(
+        codes(&result),
+        ["bundled_dispatch_assumption", "bundled_macro"],
+        "{:?}",
+        result.reasons
+    );
 }
 
 #[test]
