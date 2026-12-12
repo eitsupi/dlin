@@ -83,6 +83,45 @@ pub(crate) const CATALOG: &[BuiltinMacro] = &[
         ],
     },
     BuiltinMacro {
+        name: "length",
+        params: &["expression"],
+        audited: &[
+            ("dbt", "default__length"),
+            ("dbt", "length"),
+            ("dbt_fabric", "fabric__length"),
+            ("dbt_redshift", "redshift__length"),
+        ],
+    },
+    BuiltinMacro {
+        name: "position",
+        params: &["substring_text", "string_text"],
+        audited: &[
+            ("dbt", "default__position"),
+            ("dbt", "position"),
+            ("dbt_bigquery", "bigquery__position"),
+            ("dbt_fabric", "fabric__position"),
+        ],
+    },
+    BuiltinMacro {
+        name: "replace",
+        params: &["field", "old_chars", "new_chars"],
+        audited: &[
+            ("dbt", "default__replace"),
+            ("dbt", "replace"),
+            ("dbt_clickhouse", "clickhouse__replace"),
+        ],
+    },
+    BuiltinMacro {
+        name: "right",
+        params: &["string_text", "length_expression"],
+        audited: &[
+            ("dbt", "default__right"),
+            ("dbt", "right"),
+            ("dbt_bigquery", "bigquery__right"),
+            ("dbt_snowflake", "snowflake__right"),
+        ],
+    },
+    BuiltinMacro {
         name: "type_int",
         params: &[],
         audited: &[("dbt", "default__type_int"), ("dbt", "type_int")],
