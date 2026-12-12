@@ -363,6 +363,8 @@ impl<'a> Interp<'a> {
         let scopes = vec![base, params];
         let heap = std::mem::take(&mut st.heap);
         let mut frame = State::new(scopes, heap, Output::Known(String::new()), st.path.clone());
+        // The macro runs after what its caller accepted.
+        frame.accepted = st.accepted.clone();
         let mut positional = args.into_iter();
         // An unknown `**kwargs` may supply any parameter that is not given
         // positionally.

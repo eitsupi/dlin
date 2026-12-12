@@ -16,8 +16,8 @@ use super::ir::{Arg, BinOp, Call, Expr, ExprKind, SourceId, Span, Stmt, Target, 
 use super::known;
 use super::library::MacroLibrary;
 use super::value::{
-    AValue, Builtin, Causes, Closure, ContextObject, Heap, HeapId, HeapObj, MacroRef, Output,
-    Reason, Scope, State, merge_states, merge_value, path_difference,
+    AValue, AcceptedCall, Builtin, Causes, Closure, ContextObject, Heap, HeapId, HeapObj, MacroRef,
+    Output, Reason, Scope, State, merge_states, merge_value, path_difference,
 };
 use crate::graph::dependency::{
     AnalysisLimit, DependencyFunction, DependencyReason, ExtractionSite, RuntimeValueSource,

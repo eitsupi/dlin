@@ -287,6 +287,192 @@ fn literal_ref_under_unknown_condition_is_kept_with_a_reason() {
     assert_eq!(conditional, vec!["A"]);
 }
 
+fn runtime_names(extraction: &DependencyExtraction) -> Vec<&str> {
+    let mut names: Vec<&str> = extraction
+        .reasons
+        .iter()
+        .filter_map(|reason| match reason {
+            DependencyReason::RuntimeValueUnknown { name, .. } => name.as_deref(),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn dependency_repeated_under_unknown_condition_is_not_a_reason() {
+    // The form of `fivetran_utils.union_connections`: the source is read
+    // first, then used again only if the relation exists.
+    let e = extract(
+        r#"{%- set database = source('shop', 'orders').database %}
+{%- set relation = adapter.get_relation(database=database, schema='shop', identifier='orders') %}
+{% if relation is not none %}
+select * from {{ source('shop', 'orders') }}
+{% else %}
+select null limit 0
+{% endif %}"#,
+    );
+    assert_eq!(e.sources.len(), 1);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+    // The call is still reported as conditional.
+    assert!(
+        e.decisions
+            .iter()
+            .any(|d| d.outcome == DecisionOutcome::Accepted { conditional: true })
+    );
+}
+
+#[test]
+fn other_dependency_under_the_same_condition_is_a_reason() {
+    let e = extract(
+        r#"{{ ref('a') }}{% if target.name == 'prod' %}{{ ref('a') }}{{ ref('b') }}{% endif %}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["a", "b"]);
+    assert_eq!(runtime_names(&e), vec!["target.name"]);
+}
+
+#[test]
+fn dependency_differing_in_package_or_version_is_not_repeated() {
+    for repeated in [
+        r#"ref('pkg', 'a')"#,
+        r#"ref('a', v=2)"#,
+        r#"source('s', 'a')"#,
+    ] {
+        let e = extract(&format!(
+            r#"{{{{ ref('a') }}}}{{% if target.name == 'prod' %}}{{{{ {repeated} }}}}{{% endif %}}"#
+        ));
+        assert_eq!(runtime_names(&e), vec!["target.name"], "{repeated}");
+    }
+}
+
+#[test]
+fn dependency_accepted_later_does_not_drop_an_earlier_condition() {
+    let e = extract(r#"{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}{{ ref('a') }}"#);
+    assert_eq!(runtime_names(&e), vec!["target.name"]);
+}
+
+#[test]
+fn dependency_accepted_on_one_branch_only_is_not_repeated() {
+    let e = extract(
+        r#"{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}
+{% if target.schema == 'x' %}{{ ref('a') }}{% endif %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.name", "target.schema"]);
+}
+
+#[test]
+fn dependency_accepted_on_both_branches_is_repeated() {
+    let e = extract(
+        r#"{% if target.name == 'prod' %}{{ ref('a') }}{% else %}{{ ref('a') }}{% endif %}
+{% if target.schema == 'x' %}{{ ref('a') }}{% endif %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.name"]);
+}
+
+#[test]
+fn dependency_accepted_in_a_loop_of_unknown_length_is_not_repeated() {
+    let e = extract(
+        r#"{% for s in target.schemas %}{{ ref('a') }}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.name", "target.schemas"]);
+}
+
+#[test]
+fn dependency_accepted_in_a_known_loop_filter_is_repeated() {
+    let e = extract(
+        r#"{% for s in ['x', 'y'] if ref('a') %}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["a"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn dependency_accepted_in_a_filter_after_rejected_items_is_repeated() {
+    let e = extract(
+        r#"{% for s in ['x', 'y'] if s == 'y' and ref('a') %}{% break %}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["a"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn dependency_accepted_in_a_later_loop_filter_is_not_repeated() {
+    // The body breaks before the filter runs for the second item.
+    let e = extract(
+        r#"{% for s in ['x', 'y'] if s == 'x' or ref('a') %}{% break %}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}"#,
+    );
+    assert_eq!(ref_names(&e), vec!["a"]);
+    assert_eq!(runtime_names(&e), vec!["target.name"]);
+}
+
+#[test]
+fn calls_beyond_the_tracked_limit_keep_their_conditions() {
+    // A path tracks up to 256 accepted calls: `m0` to `m255` here.
+    let e = extract(
+        r#"{% for i in range(257) %}{{ ref('m' ~ i) }}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('m0') }}{{ ref('m255') }}{% endif %}
+{% if target.schema == 'x' %}{{ ref('m256') }}{% endif %}"#,
+    );
+    assert_eq!(e.refs.len(), 257);
+    assert_eq!(runtime_names(&e), vec!["target.schema"]);
+}
+
+#[test]
+fn calls_beyond_the_tracked_limit_alone_are_not_a_reason() {
+    let e = extract(r#"{% for i in range(300) %}{{ ref('m' ~ i) }}{% endfor %}"#);
+    assert_eq!(e.refs.len(), 300);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn tracked_limit_counts_refs_and_sources_together() {
+    let e = extract(
+        r#"{% for i in range(255) %}{{ ref('m' ~ i) }}{% endfor %}
+{{ source('s', 't') }}{{ source('s', 'u') }}
+{% if target.name == 'prod' %}{{ source('s', 't') }}{% endif %}
+{% if target.schema == 'x' %}{{ source('s', 'u') }}{% endif %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.schema"]);
+}
+
+#[test]
+fn both_branches_filling_the_last_tracked_slot_keep_it() {
+    let e = extract(
+        r#"{% for i in range(255) %}{{ ref('m' ~ i) }}{% endfor %}
+{% if target.name == 'prod' %}{{ ref('x') }}{% else %}{{ ref('x') }}{% endif %}
+{% if target.schema == 'x' %}{{ ref('x') }}{% endif %}
+{% if target.database == 'x' %}{{ ref('y') }}{% endif %}"#,
+    );
+    assert_eq!(runtime_names(&e), vec!["target.database", "target.name"]);
+}
+
+#[test]
+fn macro_sees_what_its_caller_accepted() {
+    let e = extract_with(
+        r#"{{ ref('a') }}{{ m() }}"#,
+        &[
+            r#"{% macro m() %}{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}{% endmacro %}"#,
+        ],
+        &[],
+    );
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn caller_does_not_see_what_a_macro_accepted() {
+    let e = extract_with(
+        r#"{{ m() }}{% if target.name == 'prod' %}{{ ref('a') }}{% endif %}"#,
+        &[r#"{% macro m() %}{{ ref('a') }}{% endmacro %}"#],
+        &[],
+    );
+    assert_eq!(runtime_names(&e), vec!["target.name"]);
+}
+
 #[test]
 fn unknown_condition_without_dependencies_is_not_a_reason() {
     let e = extract("{% if target.name == 'prod' %} limit 100 {% endif %}{{ ref('a') }}");

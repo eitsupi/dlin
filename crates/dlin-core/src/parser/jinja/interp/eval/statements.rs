@@ -354,7 +354,7 @@ impl<'a> Interp<'a> {
 
     pub(super) fn exec_known_loop(
         &mut self,
-        st: State,
+        mut st: State,
         target: &Target,
         items: Vec<AValue>,
         filter: Option<&Expr>,
@@ -389,6 +389,12 @@ impl<'a> Interp<'a> {
                     else_body,
                     filter.span,
                 );
+            }
+            // The filter runs for an item only after the body ran for the
+            // items before it that passed, which may break or return. It
+            // surely runs while no item before it may have passed.
+            if passing.is_empty() {
+                st.accepted = probe.accepted.clone();
             }
             match self.truth(&probe, &value, filter.span) {
                 Truth::Known(true) => passing.push((item.clone(), None)),

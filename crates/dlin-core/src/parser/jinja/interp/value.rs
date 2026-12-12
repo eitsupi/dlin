@@ -6,13 +6,14 @@
 //! provides at run time is not modelled: it is unknown, with a reason that is
 //! only reported if the value ends up selecting a dependency.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use minijinja::Value;
 
 use super::ir::MacroDef;
 use crate::graph::dependency::ExtractedDependencyReason;
+use crate::parser::sql::{RefCall, SourceCall};
 
 pub(crate) type Reason = ExtractedDependencyReason;
 
@@ -341,6 +342,20 @@ pub(crate) struct State {
     pub(crate) out: Output,
     /// Reasons of the unknown conditions this path depends on.
     pub(crate) path: Causes,
+    /// The dependencies already accepted on every way to this point of the
+    /// path. Accepting one again cannot change the dependencies, whatever
+    /// the conditions since.
+    pub(crate) accepted: Arc<HashSet<AcceptedCall>>,
+}
+
+/// The most calls a path state tracks as accepted.
+const MAX_ACCEPTED_CALLS: usize = 256;
+
+/// A ref or source call accepted as a dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum AcceptedCall {
+    Ref(RefCall),
+    Source(SourceCall),
 }
 
 impl State {
@@ -360,7 +375,22 @@ impl State {
             heap,
             out,
             path,
+            accepted: Arc::default(),
         }
+    }
+
+    /// Whether `call` was accepted on every way to this point, after which
+    /// it is. Each branch copies the set it changes and each merge compares
+    /// the sets, so it is bounded: calls beyond the bound are not tracked
+    /// and keep their conditions.
+    pub(crate) fn accept_call(&mut self, call: AcceptedCall) -> bool {
+        if self.accepted.contains(&call) {
+            return true;
+        }
+        if self.accepted.len() < MAX_ACCEPTED_CALLS {
+            Arc::make_mut(&mut self.accepted).insert(call);
+        }
+        false
     }
 
     /// Move the state out, leaving an empty one. Used where a statement
@@ -541,10 +571,31 @@ fn merge_heap_obj(a: &HeapObj, b: &HeapObj, causes: &Causes) -> HeapObj {
     }
 }
 
+/// The calls in both sets. Shares the smaller set when it is the result,
+/// as when only one path accepted more calls.
+fn accepted_on_both(
+    a: &Arc<HashSet<AcceptedCall>>,
+    b: &Arc<HashSet<AcceptedCall>>,
+) -> Arc<HashSet<AcceptedCall>> {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if Arc::ptr_eq(small, large) || small.iter().all(|call| large.contains(call)) {
+        return small.clone();
+    }
+    Arc::new(
+        small
+            .iter()
+            .filter(|call| large.contains(call))
+            .cloned()
+            .collect(),
+    )
+}
+
 /// Merge two states of the same frame reached on different paths.
 pub(crate) fn merge_states(a: State, b: State, fallback: &Causes) -> State {
+    // Only what both paths accepted is accepted after them.
+    let accepted = accepted_on_both(&a.accepted, &b.accepted);
     if a.same(&b) {
-        return a;
+        return State { accepted, ..a };
     }
     let common = a.path.intersection(&b.path);
     let causes = path_difference(&a.path, &b.path, fallback);
@@ -591,5 +642,6 @@ pub(crate) fn merge_states(a: State, b: State, fallback: &Causes) -> State {
         heap,
         out,
         path: common,
+        accepted,
     }
 }
