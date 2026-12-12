@@ -95,6 +95,60 @@ impl<'a> Interp<'a> {
         if self.proof.is_some() && !self.proof_builtin(builtin, &args, &kwargs) {
             return Err(Signal::ProofRejected);
         }
+        // A var template can recursively call var up to the interpreter's
+        // depth limit. Keep the large builtin match off that recursive path.
+        if !matches!(builtin, Builtin::Var) {
+            return self.other_builtin(st, builtin, args, kwargs, call);
+        }
+
+        let Some(name) = args.first() else {
+            return Ok(AValue::undefined());
+        };
+        let name = match self.string_arg(st, name, span) {
+            Ok(Some(name)) => name,
+            Ok(None) => return Ok(AValue::undefined()),
+            Err(causes) => return Ok(AValue::Unknown(causes)),
+        };
+        let configured = self.vars.get(&name);
+        let value = if let Some(value) = configured {
+            // Each call gets a new copy of the configured value.
+            let value = Value::from(minijinja::value::Serde(value));
+            self.adopt_result(st, value, span)
+        } else if let Some(default) = args.get(1).or_else(|| {
+            kwargs
+                .iter()
+                .find(|(key, _)| key.as_ref() == "default")
+                .map(|(_, v)| v)
+        }) {
+            default.clone()
+        } else {
+            return Ok(AValue::Unknown(Causes::one(
+                DependencyReason::UnresolvedVar {
+                    name: Some(name),
+                    at: self.site(span),
+                },
+            )));
+        };
+        if let AValue::Known(value) = &value
+            && let Some(text) = value.as_str()
+            && ["{{", "{%", "{#"]
+                .iter()
+                .any(|marker| text.contains(marker))
+        {
+            return self.render_var_template(st, name, text, configured.is_some(), span);
+        }
+        Ok(value)
+    }
+
+    fn other_builtin(
+        &mut self,
+        st: &mut State,
+        builtin: Builtin,
+        args: Vec<AValue>,
+        kwargs: Vec<(Arc<str>, AValue)>,
+        call: &Call,
+    ) -> Ev<AValue> {
+        let span = call.span;
         let kwarg = |name: &str| {
             kwargs
                 .iter()
@@ -208,40 +262,7 @@ impl<'a> Interp<'a> {
                 }
                 Ok(AValue::Relation)
             }
-            Builtin::Var => {
-                let Some(name) = args.first() else {
-                    return Ok(AValue::undefined());
-                };
-                let name = match self.string_arg(st, name, span) {
-                    Ok(Some(name)) => name,
-                    Ok(None) => return Ok(AValue::undefined()),
-                    Err(causes) => return Ok(AValue::Unknown(causes)),
-                };
-                let configured = self.vars.get(&name);
-                let value = if let Some(value) = configured {
-                    // Each call gets a new copy of the configured value.
-                    let value = Value::from(minijinja::value::Serde(value));
-                    self.adopt_result(st, value, span)
-                } else if let Some(default) = args.get(1).or_else(|| kwarg("default")) {
-                    default.clone()
-                } else {
-                    return Ok(AValue::Unknown(Causes::one(
-                        DependencyReason::UnresolvedVar {
-                            name: Some(name),
-                            at: self.site(span),
-                        },
-                    )));
-                };
-                if let AValue::Known(value) = &value
-                    && let Some(text) = value.as_str()
-                    && ["{{", "{%", "{#"]
-                        .iter()
-                        .any(|marker| text.contains(marker))
-                {
-                    return self.render_var_template(st, name, text, configured.is_some(), span);
-                }
-                Ok(value)
-            }
+            Builtin::Var => unreachable!("var templates are evaluated before other builtins"),
             Builtin::EnvVar => {
                 // The environment is never read, so the result does not depend
                 // on the machine: a default is taken like `var()`'s, and a
