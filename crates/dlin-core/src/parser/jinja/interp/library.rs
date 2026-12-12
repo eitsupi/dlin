@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::builtin_macros::{DispatchAdapter, dispatch_adapters, is_dispatch_internal_package};
+use super::builtin_macros::{
+    DispatchAdapter, audit_entry, dispatch_adapters, is_dispatch_internal_package,
+};
 use super::convert::parse_macro_file;
 use super::ir::{MacroDef, SourceId, Stmt};
 use super::value::{AValue, Builtin, Closure, MacroRef};
@@ -56,9 +58,7 @@ impl DispatchCandidate<'_> {
             name,
             catalog: Some(catalog),
         } = self
-            && super::builtin_macros::lookup(catalog)?
-                .audited
-                .contains(&(*owner, *name))
+            && audit_entry(catalog)?.audited.contains(&(*owner, *name))
         {
             return Some(catalog);
         }
@@ -118,6 +118,9 @@ type DispatchOutcome<'a> = Result<Option<DispatchCandidate<'a>>, ()>;
 /// The macros defined in the project's macro files.
 #[derive(Debug, Default)]
 pub(crate) struct MacroLibrary {
+    /// Extra catalog edges for exercising audits through the real interpreter.
+    #[cfg(test)]
+    pub(super) test_calls: &'static [(&'static str, super::builtin_macros::BundledCall)],
     pub(crate) packages: HashMap<String, PackageLibrary>,
     pub(crate) package_namespaces_complete: bool,
     macros: HashMap<Arc<str>, Arc<MacroDef>>,
@@ -268,11 +271,30 @@ impl MacroLibrary {
     }
 
     pub(super) fn dispatch(&self, name: &str, namespace: &str) -> Option<DispatchResolution> {
+        self.common_dispatch(name, namespace, self.bundled(name))
+    }
+
+    /// Resolve an audited body's dispatch without exposing its private targets
+    /// to ordinary calls or adapter-specific proof trials.
+    pub(super) fn audit_dispatch(&self, name: &str) -> Option<DispatchResolution> {
+        if !self.package_namespaces_complete {
+            return None;
+        }
+        let entry = audit_entry(name)?;
+        self.common_dispatch(name, "dbt", Some(entry.name))
+    }
+
+    fn common_dispatch(
+        &self,
+        name: &str,
+        namespace: &str,
+        catalog: Option<&'static str>,
+    ) -> Option<DispatchResolution> {
         let (root, search) = self.dispatch_search(name, namespace)?;
         let known = self.internal_inventory_known(root);
         let mut candidates = dispatch_adapters()
             .iter()
-            .map(|adapter| self.dispatch_for_adapter(root, name, &search, adapter, known));
+            .map(|adapter| self.dispatch_for_adapter(root, name, &search, adapter, known, catalog));
         let first = candidates.next()?;
         let first = first.ok()??;
         let mut assumes_bundled_absence = first.assumes_bundled_absence();
@@ -284,7 +306,7 @@ impl MacroLibrary {
             assumes_bundled_absence |= candidate.assumes_bundled_absence();
         }
         assumes_bundled_absence |= self
-            .unknown_adapter(root, name, &search, Some(&first))?
+            .unknown_adapter(root, name, &search, Some(&first), catalog)?
             .assumes_bundled_absence;
         Some(DispatchResolution {
             callee: first.into_value()?,
@@ -300,7 +322,7 @@ impl MacroLibrary {
     ) -> Option<DispatchResolution> {
         let (root, search) = self.dispatch_search(name, namespace)?;
         let Some(adapter) = adapter else {
-            return self.unknown_adapter(root, name, &search, None);
+            return self.unknown_adapter(root, name, &search, None, self.bundled(name));
         };
         let candidate = self
             .dispatch_for_adapter(
@@ -309,6 +331,7 @@ impl MacroLibrary {
                 &search,
                 adapter,
                 self.internal_inventory_known(root),
+                self.bundled(name),
             )
             .ok()??;
         Some(DispatchResolution {
@@ -366,6 +389,7 @@ impl MacroLibrary {
         name: &str,
         search: &DispatchSearch<'_>,
         first: Option<&DispatchCandidate<'_>>,
+        catalog: Option<&'static str>,
     ) -> Option<DispatchResolution> {
         let unqualified = [root];
         let (packages, mut assumes_bundled_absence) = match search {
@@ -375,7 +399,7 @@ impl MacroLibrary {
         let default_name = format!("default__{name}");
         for &package in packages {
             if package == "dbt" {
-                if let Some(audited) = self.bundled(name) {
+                if let Some(audited) = catalog {
                     // The existing effect model marks an audited bundled call
                     // partial. It does not equate a project implementation to it.
                     if first.is_some_and(|c| c.audited_macro() != Some(audited)) {
@@ -440,6 +464,7 @@ impl MacroLibrary {
         search: &DispatchSearch<'a>,
         adapter: &DispatchAdapter,
         internal_inventory_known: bool,
+        catalog: Option<&'static str>,
     ) -> DispatchOutcome<'a> {
         let internal = |registered_name: &str, catalog: Option<&'static str>| {
             let registration = adapter.internal_registration(registered_name);
@@ -471,8 +496,7 @@ impl MacroLibrary {
                     if package == "dbt" {
                         for prefix in adapter.prefixes {
                             let registered_name = format!("{prefix}__{name}");
-                            if let Some(candidate) = internal(&registered_name, self.bundled(name))?
-                            {
+                            if let Some(candidate) = internal(&registered_name, catalog)? {
                                 return Ok(Some(candidate));
                             }
                         }

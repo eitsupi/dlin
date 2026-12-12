@@ -85,6 +85,45 @@ pub(crate) enum BundledCall {
     /// as a bundled macro nor as a function. It resolves to a project macro
     /// of that name if there is one, and fails otherwise.
     Undefined(&'static str),
+    /// A bundled wrapper or an explicit dispatch in the dbt namespace.
+    #[cfg_attr(not(test), allow(dead_code))]
+    // Only test callers until the first consumer is audited.
+    Dispatch(&'static str),
+}
+
+/// Only reachable when checking calls made by audited implementations.
+/// Keep these out of public wrapper, global and explicit dispatch lookup.
+const AUDIT_ONLY: &[BuiltinMacro] = &[
+    BuiltinMacro {
+        name: "cast",
+        params: &["field", "type"],
+        audited: &[
+            ("dbt", "cast"),
+            ("dbt", "default__cast"),
+            ("dbt_snowflake", "snowflake__cast"),
+        ],
+        internal: &[],
+        reviewed: &[Reviewed {
+            definition: ("dbt_snowflake", "snowflake__cast"),
+            digest: "668ad6ab0635e8ff13c5d687c8e39dcdeeff25cc8aa779ed2372425342ef550e",
+            calls: &[],
+        }],
+    },
+    BuiltinMacro {
+        name: "string_literal",
+        params: &["value"],
+        audited: &[
+            ("dbt", "string_literal"),
+            ("dbt", "default__string_literal"),
+            ("dbt_bigquery", "bigquery__string_literal"),
+        ],
+        internal: &[],
+        reviewed: &[],
+    },
+];
+
+pub(super) fn audit_entry(name: &str) -> Option<&'static BuiltinMacro> {
+    lookup(name).or_else(|| AUDIT_ONLY.iter().find(|entry| entry.name == name))
 }
 
 pub(crate) const CATALOG: &[BuiltinMacro] = &[
@@ -334,7 +373,7 @@ mod tests {
 
     #[test]
     fn reviewed_implementations_are_audited_and_call_audited_definitions() {
-        for entry in CATALOG {
+        for entry in CATALOG.iter().chain(AUDIT_ONLY) {
             for reviewed in entry.reviewed {
                 assert!(entry.audited.contains(&reviewed.definition), "{entry:?}");
                 assert_eq!(reviewed.digest.len(), 64);
