@@ -2417,6 +2417,53 @@ fn bundled_dbt_macros_are_reasons_of_their_own() {
     );
 }
 
+/// The string functions of dbt-utils that moved into dbt take their
+/// arguments by position, by keyword in any order, or both.
+#[test]
+fn bundled_dbt_string_macros_bind_their_arguments() {
+    let macros = library(&[]).with_resolution(&root_macro_resolution(), false);
+    for sql in [
+        r#"{{ dbt.replace('col_a', "'a'", "'b'") }}"#,
+        r#"{{ dbt.replace(new_chars="'b'", old_chars="'a'", field='col_a') }}"#,
+        r#"{{ dbt.length('col_a') }}"#,
+        r#"{{ dbt.length(expression='col_a') }}"#,
+        r#"{{ dbt.position("'/'", 'col_a') }}"#,
+        r#"{{ dbt.position("'/'", string_text='col_a') }}"#,
+        r#"{{ dbt.right('col_a', 2) }}"#,
+        r#"{{ right(length_expression=2, string_text='col_a') }}"#,
+    ] {
+        let e = extract_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(codes(&e), ["bundled_macro"], "{sql}");
+    }
+    let e = extract_dependencies(
+        r#"{{ dbt.replace(ref('a'), "'x'", source('raw', 'events')) }}
+{{ dbt.position(ref('b'), 'col_a') }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["a", "b"]);
+    assert_eq!(e.sources.len(), 1);
+    for sql in [
+        r#"{{ dbt.replace('col_a', "'a'") }}"#,
+        r#"{{ dbt.length('col_a', 'col_b') }}"#,
+        r#"{{ dbt.position("'/'", substring_text='col_a') }}"#,
+        r#"{{ dbt.right('col_a', length=2) }}"#,
+    ] {
+        let e = extract_dependencies(sql, &macros, &HashMap::new());
+        assert_eq!(codes(&e), ["unsupported_jinja_construct"], "{sql}");
+    }
+    let overridden =
+        library(&[r#"{% macro default__right(s, n) %}{{ ref('root_right') }}{% endmacro %}"#])
+            .with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies(
+        r#"{{ dbt.right('col_a', 2) }}"#,
+        &overridden,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["root_right"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
 /// The reason is recorded when an implementation runs, not when one is
 /// looked up, and without the conditions around the call, which select no
 /// dependency.
