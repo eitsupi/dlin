@@ -20,7 +20,7 @@ def reviewed(*calls):
     )
 
 
-def problem(body, *calls, definitions=None):
+def problem(body, *calls, definitions=None, entries=None):
     entry = reviewed(*calls)
     digest = hashlib.sha256(body.encode()).hexdigest()
     entry.reviewed[("x", "x__split_part")] = (digest, set(calls))
@@ -30,7 +30,7 @@ def problem(body, *calls, definitions=None):
             ("dbt", "_split_part_negative"): [(PARAMS, "{{ string_text }}")],
             ("dbt", "split_part"): [(PARAMS, "")],
         }
-    return check.reviewed_problem("split_part", entry, ("x", "x__split_part"), body, definitions)
+    return check.reviewed_problem("split_part", entry, ("x", "x__split_part"), body, definitions, entries)
 
 
 class ReviewedCalls(unittest.TestCase):
@@ -130,11 +130,73 @@ class ReviewedCalls(unittest.TestCase):
         )
 
 
+class DispatchCalls(unittest.TestCase):
+    def setUp(self):
+        _, self.entries = check.catalog()
+
+    def test_wrapper_and_explicit_dispatch(self):
+        for body in (
+            "{{ dbt.cast(string_text, delimiter_text) }}",
+            "{{ adapter.dispatch('cast', 'dbt')(string_text, delimiter_text) }}",
+        ):
+            self.assertIsNone(problem(body, ("Dispatch", "cast"), entries=self.entries))
+            self.assertIsNotNone(problem(body, entries=self.entries))
+            self.assertIsNotNone(problem(body, ("Dbt", "cast"), entries=self.entries))
+        self.assertIsNone(problem(
+            "{{ dbt.string_literal(string_text) }}",
+            ("Dispatch", "string_literal"), entries=self.entries,
+        ))
+
+    def test_requires_literal_dbt_dispatch_and_positional_arguments(self):
+        for call in (
+            "adapter.dispatch('cast', 'pkg')(string_text, delimiter_text)",
+            "adapter.dispatch(string_text, 'dbt')(string_text, delimiter_text)",
+            "adapter.dispatch('cast', 'dbt')",
+            "adapter.dispatch('cast', 'dbt')(string_text)",
+            "adapter.dispatch('cast', 'dbt')(string_text, type=delimiter_text)",
+            "adapter.dispatch('cast', 'dbt')(string_text, delimiter_text)()",
+            "dbt.cast(string_text)",
+            "dbt.cast(string_text, delimiter_text, part_number)",
+            "dbt.cast(string_text, type=delimiter_text)",
+            "dbt.cast(ref('hidden'), delimiter_text)",
+        ):
+            self.assertIsNotNone(problem(
+                "{{ " + call + " }}", ("Dispatch", "cast"), entries=self.entries,
+            ), call)
+        self.assertIsNotNone(problem(
+            "{% set adapter %}x{% endset %}{{ adapter.dispatch('cast', 'dbt')(string_text, delimiter_text) }}",
+            ("Dispatch", "cast"), entries=self.entries,
+        ))
+
+    def test_cycles_and_missing_targets(self):
+        self.assertEqual(list(check.dispatch_problems(self.entries)), [])
+        for target in ("a", "b", "missing"):
+            entries = {"a": reviewed(("Dispatch", target)), "b": reviewed(("Dispatch", "a"))}
+            issues = list(check.dispatch_problems(entries))
+            self.assertEqual(len(issues), 1)
+            self.assertIn("unknown" if target == "missing" else "cycle", issues[0])
+
+    def test_upper_is_limited_to_comparing_a_parameter(self):
+        self.assertIsNone(problem("{% if (string_text|upper == 'X') %}x{% endif %}"))
+        self.assertIsNotNone(problem("{{ string_text|upper }}"))
+        self.assertIsNotNone(problem("{% if (hidden|upper == 'X') %}x{% endif %}"))
+
+
 class CatalogReading(unittest.TestCase):
     def test_reads_every_entry_and_reviewed_row(self):
         _, entries = check.catalog()
         self.assertIn("split_part", entries)
         self.assertTrue(entries["split_part"].reviewed)
+
+    def test_reads_dispatch_declarations_in_single_reviewed_rows(self):
+        source = check.CATALOG.read_text().replace(
+            "calls: &[],", 'calls: &[BundledCall::Dispatch("string_literal")],', 1
+        )
+        _, entries = check.catalog(source)
+        _, calls = entries["cast"].reviewed[("dbt_snowflake", "snowflake__cast")]
+        self.assertEqual(calls, {("Dispatch", "string_literal")})
+        with self.assertRaises(SystemExit):
+            check.catalog(source.replace("BundledCall::Dispatch(", "BundledCall::Dispatch( "))
 
     def test_fails_on_an_entry_or_row_it_cannot_read(self):
         source = check.CATALOG.read_text()

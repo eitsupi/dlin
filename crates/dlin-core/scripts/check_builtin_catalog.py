@@ -20,9 +20,11 @@ assumptions of its audit, when moving to another revision:
 - an implementation reviewed by hand instead (`reviewed` in the catalog) has
   the body it was reviewed with, by its SHA-256 digest, and the calls it
   declares: `dbt.<name>` of the entry's `default__` or internal definition,
-  which must call no macro itself, and unqualified names that no bundled
+  which must call no macro itself, positional calls to catalog wrappers or
+  explicit dbt dispatches (with no cycles), and unqualified names that no bundled
   package defines. Its Jinja may also set new local values with block `set`,
-  compute with them, and return one of them, but may not use any other name,
+  compute with them, return one of them and compare an uppercased parameter
+  to a string literal in a branch, but may not use any other name,
   method, filter or call. That an unqualified name is not a function either
   (`Undefined` in the catalog) is not checked here: when moving to another
   revision, check that dbt Fusion registers no global function of that name;
@@ -36,6 +38,7 @@ arbitrary macro does.
 """
 
 import collections
+import graphlib
 import hashlib
 import pathlib
 import re
@@ -75,7 +78,7 @@ REVIEWED_KEYWORDS = KEYWORDS | {
     "elif", "set", "endset", "not", "and", "or", "true", "false", "none",
 }
 # How each kind of declared call is written.
-CALL_KINDS = {"Dbt": "dbt", "Undefined": "unqualified"}
+CALL_KINDS = {"Dbt": "dbt", "Undefined": "unqualified", "Dispatch": "dispatch"}
 
 
 def tokens(text, pattern=TOKEN):
@@ -150,10 +153,12 @@ def catalog(source=None):
             reviewed,
             re.DOTALL,
         ):
-            rows[(package, definition)] = (
-                digest,
-                set(re.findall(r'BundledCall::(\w+)\("(\w+)"\)', calls)),
-            )
+            call_pattern = r'BundledCall::(\w+)\("(\w+)"\)'
+            parsed = set(re.findall(call_pattern, calls))
+            if (re.sub(call_pattern, "", calls).strip(" ,\t\r\n")
+                    or any(kind not in CALL_KINDS for kind, _ in parsed)):
+                raise SystemExit(f"cannot read calls for {package}.{definition}")
+            rows[(package, definition)] = (digest, parsed)
         entries[name] = Entry(
             re.findall(r'"(\w+)"', params),
             set(re.findall(r'\("(\w+)", "(\w+)"\)', audited)),
@@ -164,7 +169,7 @@ def catalog(source=None):
     if sorted(named) != sorted(entries):
         missed = sorted(set(named) - set(entries))
         raise SystemExit(f"cannot read the catalog entries {missed or named}")
-    reviewed_rows = len(re.findall(r"^\s*Reviewed \{", source, re.MULTILINE))
+    reviewed_rows = len(re.findall(r"^\s*(?:reviewed: &\[)?Reviewed \{", source, re.MULTILINE))
     if reviewed_rows != sum(len(entry.reviewed) for entry in entries.values()):
         raise SystemExit(f"cannot read every one of the {reviewed_rows} reviewed rows")
     return packages, entries
@@ -227,13 +232,62 @@ def implementation_problem(name, params, body):
     return None
 
 
-def reviewed_calls(params, body):
+def dispatch_call(found, entries, values):
+    """Recognize a whole positional call to a wrapper or a dispatch result."""
+    if not found or found[0][0] != "name":
+        return None
+    head = found[0][1]
+    if head == "adapter.dispatch":
+        if len(found) < 6 or found[2][0] != "string" or found[1:6] != [
+            ("punct", "("), found[2], ("punct", ","), ("string", "dbt"), ("punct", ")")
+        ]:
+            return None
+        name = found[2][1]
+        args = found[6:]
+    elif head.startswith("dbt."):
+        name = head[4:]
+        args = found[1:]
+    else:
+        return None
+    if name not in entries:
+        return None
+    arity = len(entries[name].params)
+    if (not args or args[0] != ("punct", "(") or args[-1] != ("punct", ")")
+            or len(args) != 2 + max(0, 2 * arity - 1)):
+        return None
+    for i, token in enumerate(args[1:-1]):
+        if i % 2:
+            if token != ("punct", ","):
+                return None
+        elif token[0] != "name" or token[1] not in values:
+            return None
+    return name
+
+
+def dispatch_problems(entries):
+    graph = graphlib.TopologicalSorter()
+    for name, entry in entries.items():
+        for _, calls in entry.reviewed.values():
+            for kind, callee in calls:
+                if kind == "Dispatch":
+                    if callee not in entries:
+                        yield f"{name}: unknown dispatch target {callee}"
+                    graph.add(name, callee)
+    try:
+        graph.prepare()
+    except graphlib.CycleError as error:
+        yield f"dispatch cycle: {error.args[1]}"
+
+
+def reviewed_calls(params, body, entries=None):
     """The calls in the Jinja of a reviewed implementation, as
-    `{("dbt" | "unqualified", name)}`, or a problem.
+    `{("dbt" | "dispatch" | "unqualified", name)}`, or a problem.
 
     Besides its parameters, the Jinja may name the local values it sets with
     a block `set` of a name other than `dbt` and the parameters, after
     setting them, and `return` one of them as the whole of a tag."""
+    if {"adapter", "dbt"}.intersection(params):
+        return "parameter shadows a dispatch namespace"
     local = set()
     calls = set()
     for match in TAG.finditer(body):
@@ -242,11 +296,23 @@ def reviewed_calls(params, body):
         found = tokens(tag, REVIEWED_TOKEN)
         if found is None:
             return f"unexpected syntax in {text!r}"
+        if match.group(1) is not None:
+            target = dispatch_call(found, entries or {}, local.union(params))
+            if target is not None:
+                calls.add(("dispatch", target))
+                continue
+        elif (len(found) == 9 and found[0] in (("name", "if"), ("name", "elif"))
+              and found[2][0] == "name" and found[2][1] in params
+              and found[7][0] == "string" and found[1:] == [
+                  ("punct", "("), found[2], ("punct", "|"), ("name", "upper"),
+                  ("punct", "="), ("punct", "="), found[7], ("punct", ")")
+              ]):
+            continue
         if found and found[0] == ("name", "set"):
             if match.group(2) is None or len(found) != 2 or found[1][0] != "name":
                 return f"sets other than a block in {text!r}"
             target = found[1][1]
-            if target in params or target in REVIEWED_KEYWORDS or target == "dbt" or "." in target:
+            if target in params or target in REVIEWED_KEYWORDS or target in ("dbt", "adapter") or "." in target:
                 return f"sets {target!r} in {text!r}"
             local.add(target)
             continue
@@ -308,11 +374,11 @@ def terminal_problem(name, entry, target, body):
     return None
 
 
-def reviewed_problem(name, entry, key, body, definitions):
+def reviewed_problem(name, entry, key, body, definitions, entries=None):
     digest, declared = entry.reviewed[key]
     if hashlib.sha256(body.encode()).hexdigest() != digest:
         return "the body is not the one reviewed"
-    calls = reviewed_calls(entry.params, body)
+    calls = reviewed_calls(entry.params, body, entries)
     if isinstance(calls, str):
         return calls
     expected = {(CALL_KINDS.get(kind, kind), callee) for kind, callee in declared}
@@ -346,13 +412,15 @@ def main(path):
     print(f"dbt-labs/dbt-core {revision or '(not a git checkout)'}")
     packages, definitions = bundled(checkout)
     expected_packages, entries = catalog()
-    failures = []
+    failures = list(dispatch_problems(entries))
     for package in sorted(packages - expected_packages):
         failures.append(f"new bundled package: {package}")
     for package in sorted(expected_packages - packages):
         failures.append(f"bundled package gone: {package}")
     for name, entry in sorted(entries.items()):
         params = entry.params
+        if ("dbt", name) not in entry.audited or ("dbt", f"default__{name}") not in entry.audited:
+            failures.append(f"{name}: missing wrapper or default")
         candidates = {
             key for key in definitions if key[1] == name or key[1].endswith(f"__{name}")
         }
@@ -379,7 +447,7 @@ def main(path):
             if key[1] == name:
                 problem = wrapper_problem(name, params, body)
             elif key in entry.reviewed:
-                problem = reviewed_problem(name, entry, key, body, definitions)
+                problem = reviewed_problem(name, entry, key, body, definitions, entries)
             else:
                 problem = implementation_problem(name, params, body)
             if problem:

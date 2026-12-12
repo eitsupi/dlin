@@ -3227,3 +3227,89 @@ fn sql_proof_does_not_assume_correlated_adapter_choices() {
     assert_eq!(codes(&result), ["unsupported_dispatch"]);
     assert!(result.refs.is_empty());
 }
+
+#[test]
+fn audit_only_dispatch_targets_are_not_public_builtins() {
+    let macros = library(&[]).with_resolution(&root_macro_resolution(), false);
+    for name in ["cast", "string_literal", "future_macro"] {
+        assert!(builtin_macros::lookup(name).is_none());
+        assert!(macros.bundled_global(name).is_none());
+        assert!(macros.namespace_member("dbt", name).is_err());
+        assert!(macros.dispatch(name, "dbt").is_none());
+        for adapter in builtin_macros::dispatch_adapters() {
+            assert!(macros.dispatch_on(Some(adapter), name, "dbt").is_none());
+        }
+        assert!(macros.dispatch_on(None, name, "dbt").is_none());
+    }
+}
+
+#[test]
+fn reviewed_dispatch_requires_a_common_audited_target() {
+    use builtin_macros::BundledCall::Dispatch;
+    let choose = r#"{% macro default__choose() %}{{ dbt.right('id', 1) }}{% endmacro %}
+                     {% macro bigquery__choose() %}max(id){% endmacro %}"#;
+    let project = |files: &[&str], resolution: &crate::parser::project::MacroResolution| {
+        let mut macros = library(files).with_resolution(resolution, false);
+        macros.package_namespaces_complete = true;
+        macros
+    };
+    let check = |mut macros: MacroLibrary, accepted: bool| {
+        if macros.test_calls.is_empty() {
+            macros.test_calls = &[
+                ("right", Dispatch("cast")),
+                ("right", Dispatch("string_literal")),
+                ("cast", Dispatch("string_literal")),
+            ];
+        }
+        let direct = extract_dependencies(r#"{{ dbt.right('id', 1) }}"#, &macros, &HashMap::new());
+        let proof = extract_model_dependencies(
+            r#"{{ adapter.dispatch('choose', 'root')() }}"#,
+            &macros,
+            &HashMap::new(),
+        );
+        if accepted {
+            assert_eq!(codes(&direct), ["bundled_macro"]);
+            assert_eq!(codes(&proof), ["bundled_macro"]);
+        } else {
+            assert_eq!(codes(&direct), ["unsupported_macro_namespace"]);
+            assert_eq!(codes(&proof), ["unsupported_dispatch"]);
+        }
+    };
+    let root = root_macro_resolution();
+    check(project(&[choose], &root), true);
+    // The outer wrapper resolves, but the nested call requires a complete inventory.
+    check(library(&[choose]).with_resolution(&root, false), false);
+    for replacement in [
+        r#"{% macro default__cast(f,t) %}{{ ref('hidden') }}{% endmacro %}"#,
+        r#"{% macro default__string_literal(v) %}{{ ref('hidden') }}{% endmacro %}"#,
+        r#"{% macro custom__cast(f,t) %}{{ ref('hidden') }}{% endmacro %}"#,
+    ] {
+        check(project(&[choose, replacement], &root), false);
+    }
+    let mut cycle = project(&[choose], &root);
+    cycle.test_calls = &[
+        ("right", Dispatch("cast")),
+        ("cast", Dispatch("string_literal")),
+        ("string_literal", Dispatch("cast")),
+    ];
+    check(cycle, false);
+    let resolution = crate::parser::project::MacroResolution {
+        dispatch_overrides: crate::parser::project::DispatchOverrides::Orders(HashMap::from([(
+            "dbt".to_owned(),
+            Some(vec!["pkg".to_owned(), "dbt".to_owned()]),
+        )])),
+        ..root
+    };
+    let mut macros = project(&[choose], &resolution);
+    let package = library(&[r#"{% macro default__cast(f,t) %}{{ ref('hidden') }}{% endmacro %}"#]);
+    macros.packages.insert(
+        "pkg".to_owned(),
+        PackageLibrary::Installed(Box::new(package)),
+    );
+    check(macros, false);
+    let mut incomplete = project(&[choose], &resolution);
+    incomplete
+        .packages
+        .insert("pkg".to_owned(), PackageLibrary::Incomplete);
+    assert!(incomplete.audit_dispatch("cast").is_none());
+}
