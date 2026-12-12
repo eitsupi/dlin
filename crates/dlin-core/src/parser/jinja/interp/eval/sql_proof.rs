@@ -8,6 +8,7 @@ use crate::parser::jinja::interp::ir::MacroDef;
 pub(super) struct SqlProof {
     /// None checks the fallback for adapters outside the pinned inventory.
     pub(super) adapter: Option<&'static DispatchAdapter>,
+    pub(super) used_adapter_choice: bool,
     pub(super) candidate_depth: usize,
 }
 
@@ -19,7 +20,9 @@ impl Interp<'_> {
         {
             return self.eval(state, expr);
         }
-        let before = state.clone();
+        let Some(before) = self.proof_snapshot(state) else {
+            return self.eval(state, expr);
+        };
         // Reasons from earlier expressions (including the same diagnostic at
         // a different execution of this expression) must remain intact.
         let previous = std::mem::take(&mut self.rec.reasons);
@@ -42,9 +45,20 @@ impl Interp<'_> {
         value
     }
 
+    fn proof_snapshot(&mut self, state: &State) -> Option<State> {
+        let cost = state.snapshot_cost();
+        if cost > MAX_STEPS.saturating_sub(self.proof_steps) {
+            self.proof_steps = MAX_STEPS;
+            return None;
+        }
+        self.proof_steps += cost;
+        Some(state.clone())
+    }
+
     fn prove_sql_output(&mut self, state: &State, expr: &Expr) -> Option<BTreeSet<Reason>> {
         let mut audited = BTreeSet::new();
         for adapter in std::iter::once(None).chain(dispatch_adapters().iter().map(Some)) {
+            let mut snapshot = self.proof_snapshot(state)?;
             let mut trial = Interp::new(self.library, self.source, self.vars);
             trial.incremental = self.incremental;
             trial.template = self.template;
@@ -53,9 +67,10 @@ impl Interp<'_> {
             trial.record_config = false;
             trial.proof = Some(SqlProof {
                 adapter,
+                used_adapter_choice: false,
                 candidate_depth: 0,
             });
-            let result = trial.eval(&mut state.clone(), expr);
+            let result = trial.eval(&mut snapshot, expr);
             self.proof_steps = trial.steps;
             if !matches!(result, Ok(AValue::SqlFragment { dispatch: true }))
                 || trial.rec.refs.iter().any(|r| !self.rec.refs.contains(r))
@@ -167,6 +182,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sql_proof_charges_snapshots_even_without_dispatch() {
+        let library = MacroLibrary::new(&[]);
+        let source = "{% for i in range(40) %}{{ [i] }}{% endfor %}{{ ref('later') }}";
+        let template =
+            super::super::super::convert::parse_template(source, SourceId::Template).unwrap();
+        let vars = HashMap::new();
+        let mut evaluator = Interp::new(&library, source, &vars);
+        evaluator.sql_model = true;
+        evaluator.proof_steps = MAX_STEPS - 400;
+        evaluator.run_template(&template.body).unwrap();
+        assert_eq!(evaluator.proof_steps, MAX_STEPS);
+        assert_eq!(evaluator.rec.refs[0].name, "later");
+    }
+
+    #[test]
     fn sql_output_proof_exhaustion_keeps_the_dispatch_reason() {
         let library = MacroLibrary::new(&[(
             "macros/candidates.sql".into(),
@@ -194,7 +224,7 @@ mod tests {
         // adapter set would consume more than the remaining budget.
         evaluator.proof_steps = MAX_STEPS - 20;
         evaluator.run_template(&template.body).unwrap();
-        assert!(evaluator.proof_steps > MAX_STEPS);
+        assert!(evaluator.proof_steps >= MAX_STEPS);
         assert!(evaluator.steps < MAX_STEPS);
         assert_eq!(evaluator.rec.refs.len(), 1);
         assert_eq!(evaluator.rec.refs[0].name, "later");

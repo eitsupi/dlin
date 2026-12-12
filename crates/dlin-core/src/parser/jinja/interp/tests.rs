@@ -2600,3 +2600,24 @@ fn sql_proof_keeps_bundled_absence_and_rejects_aborting_defaults() {
         assert_eq!(codes(&result), [expected]);
     }
 }
+
+#[test]
+fn sql_proof_does_not_assume_correlated_adapter_choices() {
+    let macros = library(&[r#"
+{% macro default__outer() %}{{ adapter.dispatch('inner', 'root')('safe') }}{% endmacro %}
+{% macro bigquery__outer() %}{{ adapter.dispatch('inner', 'root')('unsafe') }}{% endmacro %}
+{% macro default__inner(mode) %}id{% endmacro %}
+{% macro postgres__inner(mode) %}
+  {% if mode == 'unsafe' %}{{ ref('hidden_dependency') }}{% else %}id{% endif %}
+{% endmacro %}
+"#])
+    .with_resolution(&root_macro_resolution(), false);
+    // An unindexed adapter could inherit both BigQuery and Postgres.
+    let result = extract_model_dependencies(
+        "{{ adapter.dispatch('outer', 'root')() }}",
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(codes(&result), ["unsupported_dispatch"]);
+    assert!(result.refs.is_empty());
+}

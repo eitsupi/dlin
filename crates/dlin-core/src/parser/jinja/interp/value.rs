@@ -344,6 +344,16 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Heap objects are shared, but a snapshot copies the map entries and bindings.
+    pub(crate) fn snapshot_cost(&self) -> u64 {
+        1 + self.heap.0.len() as u64
+            + self
+                .scopes
+                .iter()
+                .map(|scope| 1 + scope.len() as u64)
+                .sum::<u64>()
+    }
+
     pub(crate) fn new(scopes: Vec<Scope>, heap: Heap, out: Output, path: Causes) -> Self {
         Self {
             scopes,

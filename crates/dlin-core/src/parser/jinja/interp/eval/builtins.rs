@@ -496,9 +496,17 @@ impl<'a> Interp<'a> {
     }
 
     fn resolve_dispatch(&mut self, name: &str, namespace: &str, span: Span) -> Option<AValue> {
-        let resolution = match &self.proof {
-            Some(proof) => self.library.dispatch_on(proof.adapter, name, namespace)?,
-            None => self.library.dispatch(name, namespace)?,
+        let resolution = if let Some(common) = self.library.dispatch(name, namespace) {
+            common
+        } else {
+            // A custom adapter can inherit several prefixes. Checking one fixed
+            // adapter per trial cannot establish correlations between choices.
+            let proof = self.proof.as_mut()?;
+            if proof.used_adapter_choice {
+                return None;
+            }
+            proof.used_adapter_choice = true;
+            self.library.dispatch_on(proof.adapter, name, namespace)?
         };
         let mut callee = resolution.callee;
         if resolution.assumes_bundled_absence
