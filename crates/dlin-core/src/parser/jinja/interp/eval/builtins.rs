@@ -485,7 +485,7 @@ impl<'a> Interp<'a> {
                         }
                     };
                 }
-                if !self.bundled_calls_resolve(st, name, &positional) {
+                if !self.bundled_calls_resolve(st, name, &positional, span)? {
                     // An implementation may call a project macro, so the
                     // audit does not apply: the call stays unanalysed.
                     if self.proof.is_some() {

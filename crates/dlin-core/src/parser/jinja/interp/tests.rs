@@ -3450,3 +3450,51 @@ fn outer_override_and_returned_value_keep_their_own_effects() {
     );
     assert_eq!(codes(&e), ["unsupported_macro_namespace"]);
 }
+
+#[test]
+fn repeated_receiver_walks_exhaust_the_model_work_budget() {
+    let mut macros = library(&[r#"{% macro hidden() %}{{ ref('hidden') }}{% endmacro %}"#])
+        .with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    // Even a rejected receiver can require walking the entire list.
+    for (extra, expected) in [
+        ("", "bundled_macro"),
+        (
+            r#"{% do fields.append({'strip': hidden}) %}"#,
+            "unsupported_macro_namespace",
+        ),
+    ] {
+        let sql = format!(
+            r#"{{{{ ref('before') }}}}
+{{% set fields = range(1000) | list %}}{extra}
+{{% for i in range(1100) %}}
+{{{{ dbt.safe_cast(fields, 'array<string>') }}}}
+{{% endfor %}}
+{{{{ ref('after') }}}}"#
+        );
+        let e = extract_model_dependencies(&sql, &macros, &HashMap::new());
+        assert_eq!(ref_names(&e), ["before"]);
+        assert!(codes(&e).contains(&expected), "{:?}", e.reasons);
+        assert!(
+            e.reasons.iter().any(|reason| matches!(reason,
+                DependencyReason::AnalysisLimitReached { limit: AnalysisLimit::WorkBudget, at }
+                    if at.line == Some(4)
+            )),
+            "{:?}",
+            e.reasons
+        );
+    }
+}
+
+#[test]
+fn receiver_item_limit_alone_does_not_stop_the_model() {
+    let mut macros = library(&[]).with_resolution(&root_macro_resolution(), false);
+    macros.package_namespaces_complete = true;
+    // The list itself takes one visit in addition to its 10,000 items.
+    let sql = r#"{% set fields = range(10000) | list %}
+        {{ dbt.safe_cast(fields, 'array<string>') }}
+        {{ ref('after') }}"#;
+    let e = extract_model_dependencies(sql, &macros, &HashMap::new());
+    assert_eq!(ref_names(&e), ["after"]);
+    assert_eq!(codes(&e), ["unsupported_macro_namespace"]);
+}
