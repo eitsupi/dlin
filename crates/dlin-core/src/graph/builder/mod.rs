@@ -164,13 +164,14 @@ impl<'a> GraphBuilder<'a> {
             NodeType::Test => (EdgeType::Test, EdgeType::Test),
             _ => (EdgeType::Ref, EdgeType::Source),
         };
+        let mut reasons = deps.reasons;
         for (call, at) in &deps.refs {
-            self.link_ref(owner, call, at.clone(), ref_edge);
+            self.link_ref(owner, call, at.clone(), ref_edge, &mut reasons);
         }
         for (call, at) in &deps.sources {
-            self.link_source(owner, call, at.clone(), source_edge);
+            self.link_source(owner, call, at.clone(), source_edge, &mut reasons);
         }
-        self.add_reasons(owner, deps.reasons);
+        self.add_reasons(owner, reasons);
     }
 
     /// Add reasons to a node's dependency analysis.
@@ -182,28 +183,26 @@ impl<'a> GraphBuilder<'a> {
         self.graph[idx].dependency_analysis.extend(reasons);
     }
 
-    /// Resolve a `ref()` of the node at `owner` and add its edge, recording
-    /// why the target is uncertain. A target that does not exist becomes a
-    /// phantom node, as before.
+    /// Resolve a `ref()` of the node at `owner` and add its edge, adding to
+    /// `reasons` why the target is uncertain. A target that does not exist
+    /// becomes a phantom node, as before. The caller adds the reasons of a
+    /// node at once, since adding them sorts all of them.
     fn link_ref(
         &mut self,
         owner: NodeIndex,
         call: &RefCall,
         at: NodeCallSite,
         edge_type: EdgeType,
+        reasons: &mut Vec<NodeDependencyReason>,
     ) {
-        let mut reasons = Vec::new();
         if let Some(package) = &call.package
             && *package != self.project_name
         {
-            self.add_reasons(
-                owner,
-                [DependencyReason::UnsupportedRefPackage {
-                    package: package.clone(),
-                    name: call.name.clone(),
-                    at,
-                }],
-            );
+            reasons.push(DependencyReason::UnsupportedRefPackage {
+                package: package.clone(),
+                name: call.name.clone(),
+                at,
+            });
             return;
         }
         if call.version.is_none() {
@@ -227,7 +226,6 @@ impl<'a> GraphBuilder<'a> {
         }
         self.graph
             .add_edge(dep_idx, owner, EdgeData::direct(edge_type));
-        self.add_reasons(owner, reasons);
     }
 
     /// Resolve a `source()` of the node at `owner` and add its edge, like
@@ -238,17 +236,15 @@ impl<'a> GraphBuilder<'a> {
         call: &SourceCall,
         at: NodeCallSite,
         edge_type: EdgeType,
+        reasons: &mut Vec<NodeDependencyReason>,
     ) {
         let dep_idx = self.get_or_create_phantom_source(&call.source_name, &call.table_name);
         if self.graph[dep_idx].node_type == NodeType::Phantom {
-            self.add_reasons(
-                owner,
-                [DependencyReason::UnresolvedSource {
-                    source: call.source_name.clone(),
-                    table: call.table_name.clone(),
-                    at,
-                }],
-            );
+            reasons.push(DependencyReason::UnresolvedSource {
+                source: call.source_name.clone(),
+                table: call.table_name.clone(),
+                at,
+            });
         }
         self.graph
             .add_edge(dep_idx, owner, EdgeData::direct(edge_type));
@@ -650,12 +646,11 @@ fn process_sql_edges(
         let owner_id = gb.graph[current_idx].unique_id.clone();
         let path = gb.display_path(sql_path);
         let at = |site: &ExtractionSite| site.clone().at_node(owner_id.clone(), path.clone());
-        let reasons: Vec<_> = extraction
+        let mut reasons: Vec<_> = extraction
             .reasons
             .iter()
             .map(|reason| reason.clone().map_site(|site| at(&site)))
             .collect();
-        gb.add_reasons(current_idx, reasons);
 
         // Use EdgeType::Test when the target node is a test, so all test
         // relationships render with consistent edge labels/styles.
@@ -666,11 +661,12 @@ fn process_sql_edges(
             (EdgeType::Ref, EdgeType::Source)
         };
         for (call, site) in extraction.refs.iter().zip(&extraction.ref_sites) {
-            gb.link_ref(current_idx, call, at(site), ref_edge);
+            gb.link_ref(current_idx, call, at(site), ref_edge, &mut reasons);
         }
         for (call, site) in extraction.sources.iter().zip(&extraction.source_sites) {
-            gb.link_source(current_idx, call, at(site), source_edge);
+            gb.link_source(current_idx, call, at(site), source_edge, &mut reasons);
         }
+        gb.add_reasons(current_idx, reasons);
     }
 
     Ok(())
