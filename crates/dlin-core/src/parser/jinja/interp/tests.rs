@@ -528,6 +528,47 @@ fn returned_value_keeps_the_conditions_of_an_earlier_return() {
 }
 
 #[test]
+fn macro_output_keeps_the_conditions_of_returns_with_one_value() {
+    // `x` when either condition holds, `y` otherwise.
+    let e = extract_with(
+        "{{ ref(m() | trim) }}",
+        &[
+            r#"{% macro m() %}{% if target.name == 'a' %}{{ return('x') }}{% endif %}{% if target.schema == 'b' %}{{ return('x') }}{% endif %}y{% endmacro %}"#,
+        ],
+        &[],
+    );
+    assert!(e.refs.is_empty());
+    assert_eq!(runtime_names(&e), vec!["target.name", "target.schema"]);
+}
+
+#[test]
+fn macro_output_with_one_value_on_every_exit_is_known() {
+    let e = extract_with(
+        "{{ ref(m()) }}",
+        &[
+            r#"{% macro m() %}{% if target.name == 'a' %}{{ return('x') }}{% endif %}{% if target.schema == 'b' %}{{ return('x') }}{% endif %}x{% endmacro %}"#,
+        ],
+        &[],
+    );
+    assert_eq!(ref_names(&e), vec!["x"]);
+    assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+#[test]
+fn macro_state_keeps_the_conditions_of_returns_with_one_value() {
+    // The list gets `x` when either condition holds, `y` otherwise.
+    let e = extract_with(
+        "{% set out = [] %}{% do m(out) %}{{ ref(out[0]) }}",
+        &[
+            r#"{% macro m(out) %}{% if target.name == 'a' %}{% do out.append('x') %}{{ return('') }}{% endif %}{% if target.schema == 'b' %}{% do out.append('x') %}{{ return('') }}{% endif %}{% do out.append('y') %}{% endmacro %}"#,
+        ],
+        &[],
+    );
+    assert!(e.refs.is_empty());
+    assert_eq!(runtime_names(&e), vec!["target.name", "target.schema"]);
+}
+
+#[test]
 fn returns_on_both_sides_under_other_conditions_keep_all_of_them() {
     let e = in_macro(
         r#"{% if target.name == 'a' %}{% if target.schema == 'b' %}{{ return('') }}{% endif %}{% else %}{% if target.database == 'c' %}{{ return('') }}{% endif %}{% endif %}{{ ref('x') }}"#,

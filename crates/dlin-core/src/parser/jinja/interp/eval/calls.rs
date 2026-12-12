@@ -405,17 +405,22 @@ impl<'a> Interp<'a> {
             frame.assign(Arc::from("caller"), caller);
         }
         let flow = self.exec_block(frame, &def.body)?;
+        // The exits split where the macro was called.
         let fallback = Causes::default();
-        let normal = merge_opt(
+        let split = Split {
+            base: Some(&st.path),
+            fallback: &fallback,
+        };
+        let normal = merge_opt_split(
             flow.normal,
-            merge_opt(flow.brk, flow.cont, &fallback),
-            &fallback,
+            merge_opt_split(flow.brk, flow.cont, split),
+            split,
         )
         .map(|mut state| {
             let value = std::mem::replace(&mut state.out, Output::Discard).into_value();
             (state, value)
         });
-        match merge_ret(normal, flow.ret, &fallback) {
+        match merge_ret_split(normal, flow.ret, split) {
             Some((state, value)) => {
                 st.heap = state.heap;
                 Ok(value)

@@ -681,3 +681,33 @@ pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State 
         accepted,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::dependency::{DependencyReason, ExtractionSite, RuntimeValueSource};
+
+    fn cause(name: &str) -> Causes {
+        Causes::one(DependencyReason::RuntimeValueUnknown {
+            source: RuntimeValueSource::TargetAttribute,
+            name: Some(name.to_string()),
+            at: ExtractionSite::default(),
+        })
+    }
+
+    #[test]
+    fn split_reasons_exclude_the_path_at_the_split() {
+        let (d, a, b) = (cause("d"), cause("a"), cause("b"));
+        let base = d.clone();
+        let split = Split {
+            base: Some(&base),
+            fallback: &Causes::default(),
+        };
+        let left = d.union(&a);
+        let right = left.union(&b);
+        assert_eq!(split.causes(&left, &right), a.union(&b));
+        // Without a known split, only the difference is used.
+        let fallback = Causes::default();
+        assert_eq!(path_difference(&left, &right, &fallback), b);
+    }
+}
