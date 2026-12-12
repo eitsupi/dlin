@@ -74,12 +74,13 @@ impl Interp<'_> {
             let available_tokens = MAX_ACTIVE_TEMPLATE_TOKENS - self.var_template_tokens;
             match parse_var_template(text, available_tokens) {
                 Ok((template, token_count)) => {
-                    let frame = State::new(
+                    let mut frame = State::new(
                         vec![Scope::new()],
                         Heap::default(),
                         Output::Known(String::new()),
                         caller.path.clone(),
                     );
+                    frame.accepted = caller.accepted.clone();
                     self.depth += 1;
                     self.var_template_tokens += token_count;
                     let result = self.exec_block(frame, &template.body);

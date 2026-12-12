@@ -554,21 +554,32 @@ impl<'a> Interp<'a> {
 
     pub(super) fn accept(
         &mut self,
-        st: &State,
+        st: &mut State,
         reference: Option<RefCall>,
         source: Option<SourceCall>,
         span: Span,
     ) {
         let conditional = !st.path.is_empty();
-        self.rec.add_causes(&st.path);
-        let (function, literals) = match (&reference, &source) {
-            (Some(r), _) => (DependencyFunction::Ref, vec![r.name.clone()]),
+        let (function, literals, call) = match (&reference, &source) {
+            (Some(r), _) => (
+                DependencyFunction::Ref,
+                vec![r.name.clone()],
+                AcceptedCall::Ref(r.clone()),
+            ),
             (_, Some(s)) => (
                 DependencyFunction::Source,
                 vec![s.source_name.clone(), s.table_name.clone()],
+                AcceptedCall::Source(s.clone()),
             ),
             _ => return,
         };
+        // A call already accepted on every way here is a dependency whether
+        // or not the conditions since hold. A proof trial keeps the
+        // conditions, since only its reasons are compared.
+        if self.proof.is_some() || !st.has_accepted(&call) {
+            self.rec.add_causes(&st.path);
+        }
+        st.mark_accepted(call);
         let at = self.site(span);
         if let Some(r) = &reference {
             self.rec.add_ref(r.clone(), at.clone());

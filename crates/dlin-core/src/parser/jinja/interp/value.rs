@@ -13,6 +13,7 @@ use minijinja::Value;
 
 use super::ir::MacroDef;
 use crate::graph::dependency::ExtractedDependencyReason;
+use crate::parser::sql::{RefCall, SourceCall};
 
 pub(crate) type Reason = ExtractedDependencyReason;
 
@@ -341,6 +342,17 @@ pub(crate) struct State {
     pub(crate) out: Output,
     /// Reasons of the unknown conditions this path depends on.
     pub(crate) path: Causes,
+    /// The dependencies already accepted on every way to this point of the
+    /// path. Accepting one again cannot change the dependencies, whatever
+    /// the conditions since.
+    pub(crate) accepted: Arc<Vec<AcceptedCall>>,
+}
+
+/// A ref or source call accepted as a dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AcceptedCall {
+    Ref(RefCall),
+    Source(SourceCall),
 }
 
 impl State {
@@ -360,6 +372,18 @@ impl State {
             heap,
             out,
             path,
+            accepted: Arc::default(),
+        }
+    }
+
+    /// Whether `call` was accepted on every way to this point.
+    pub(crate) fn has_accepted(&self, call: &AcceptedCall) -> bool {
+        self.accepted.contains(call)
+    }
+
+    pub(crate) fn mark_accepted(&mut self, call: AcceptedCall) {
+        if !self.has_accepted(&call) {
+            Arc::make_mut(&mut self.accepted).push(call);
         }
     }
 
@@ -543,8 +567,20 @@ fn merge_heap_obj(a: &HeapObj, b: &HeapObj, causes: &Causes) -> HeapObj {
 
 /// Merge two states of the same frame reached on different paths.
 pub(crate) fn merge_states(a: State, b: State, fallback: &Causes) -> State {
+    // Only what both paths accepted is accepted after them.
+    let accepted = if Arc::ptr_eq(&a.accepted, &b.accepted) {
+        a.accepted.clone()
+    } else {
+        Arc::new(
+            a.accepted
+                .iter()
+                .filter(|call| b.has_accepted(call))
+                .cloned()
+                .collect(),
+        )
+    };
     if a.same(&b) {
-        return a;
+        return State { accepted, ..a };
     }
     let common = a.path.intersection(&b.path);
     let causes = path_difference(&a.path, &b.path, fallback);
@@ -591,5 +627,6 @@ pub(crate) fn merge_states(a: State, b: State, fallback: &Causes) -> State {
         heap,
         out,
         path: common,
+        accepted,
     }
 }
