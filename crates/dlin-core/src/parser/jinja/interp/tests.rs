@@ -2522,6 +2522,26 @@ fn bundled_dbt_split_part_needs_its_calls_to_reach_the_reviewed_ones() {
     // The other macros of the catalog do not call abs().
     let e = extract_dependencies("{{ dbt.right('col_a', 2) }}", &macros, &HashMap::new());
     assert_eq!(codes(&e), ["bundled_macro"]);
+    // The arguments are still evaluated.
+    let e = extract_dependencies(
+        r#"{{ dbt.split_part(ref('a'), "'/'", -1) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(ref_names(&e), ["a"]);
+    assert_eq!(codes(&e), ["unsupported_macro_namespace"]);
+    // Nor with two root macros of that name.
+    let macros = library(&[
+        r#"{% macro abs(x) %}{{ x }}{% endmacro %}"#,
+        r#"{% macro abs(x) %}{{ x }}{% endmacro %}"#,
+    ])
+    .with_resolution(&root_macro_resolution(), false);
+    let e = extract_dependencies(
+        r#"{{ dbt.split_part('col_a', "'/'", 1) }}"#,
+        &macros,
+        &HashMap::new(),
+    );
+    assert_eq!(codes(&e), ["unsupported_macro_namespace"]);
     // A root default is analysed instead of the bundled implementations.
     let macros = library(&[
         r#"{% macro abs(x) %}{{ ref('hidden') }}{% endmacro %}"#,
@@ -2535,6 +2555,26 @@ fn bundled_dbt_split_part_needs_its_calls_to_reach_the_reviewed_ones() {
     );
     assert_eq!(ref_names(&e), ["root_split"]);
     assert!(e.reasons.is_empty(), "{:?}", e.reasons);
+}
+
+/// The calls of a bundled implementation resolve from the node, a model of
+/// the root project: an abs() of an installed package is not in the way,
+/// and a root _split_part_negative does not take a direct `dbt.` call.
+#[test]
+fn bundled_dbt_split_part_resolves_its_calls_from_the_root_project() {
+    let mut macros =
+        library(&[r#"{% macro _split_part_negative(a, b, c) %}{{ ref('hidden') }}{% endmacro %}"#])
+            .with_resolution(&root_macro_resolution(), false);
+    let pkg = library(&[
+        r#"{% macro abs(x) %}{{ ref('hidden') }}{% endmacro %}"#,
+        r#"{% macro first_part(s) %}{{ dbt.split_part(s, "'/'", -1) }}{% endmacro %}"#,
+    ]);
+    macros
+        .packages
+        .insert("pkg".to_owned(), PackageLibrary::Installed(Box::new(pkg)));
+    let e = extract_dependencies(r#"{{ pkg.first_part('col_a') }}"#, &macros, &HashMap::new());
+    assert!(e.refs.is_empty());
+    assert_eq!(codes(&e), ["bundled_macro"], "{:?}", e.reasons);
 }
 
 /// The reason is recorded when an implementation runs, not when one is

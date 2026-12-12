@@ -77,9 +77,9 @@ pub(super) struct Reviewed {
 /// A call made by a reviewed implementation.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BundledCall {
-    /// `dbt.<name>()` of an audited or internal definition of the same
-    /// entry. dbt Fusion resolves it in the bundled `dbt` package, whatever
-    /// the project defines.
+    /// `dbt.<name>()` of the `default__` or an internal definition of the
+    /// same entry, which calls no macro. dbt Fusion resolves it in the
+    /// bundled `dbt` package, whatever the project defines.
     Dbt(&'static str),
     /// An unqualified call of a name the revision defines nowhere, neither
     /// as a bundled macro nor as a function. It resolves to a project macro
@@ -339,9 +339,11 @@ mod tests {
                 assert!(entry.audited.contains(&reviewed.definition), "{entry:?}");
                 assert_eq!(reviewed.digest.len(), 64);
                 for call in reviewed.calls {
+                    // A direct call reaches a definition that dispatches
+                    // nothing, not the wrapper.
                     if let BundledCall::Dbt(name) = call {
                         assert!(
-                            entry.audited.contains(&("dbt", name))
+                            *name == format!("default__{}", entry.name)
                                 || entry.internal.contains(&("dbt", name)),
                             "{entry:?}"
                         );

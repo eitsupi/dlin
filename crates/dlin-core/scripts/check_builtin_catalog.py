@@ -19,10 +19,13 @@ assumptions of its audit, when moving to another revision:
   `caller`, `return(field)` or calling a parameter, fails;
 - an implementation reviewed by hand instead (`reviewed` in the catalog) has
   the body it was reviewed with, by its SHA-256 digest, and the calls it
-  declares: `dbt.<name>` of an audited or internal definition of the entry,
-  and unqualified names that no bundled package defines. Its Jinja may also
-  set local variables, compute with them, and return one of them, but may not
-  use any other name, method, filter or call;
+  declares: `dbt.<name>` of the entry's `default__` or internal definition,
+  which must call no macro itself, and unqualified names that no bundled
+  package defines. Its Jinja may also set new local values with block `set`,
+  compute with them, and return one of them, but may not use any other name,
+  method, filter or call. That an unqualified name is not a function either
+  (`Undefined` in the catalog) is not checked here: when moving to another
+  revision, check that dbt Fusion registers no global function of that name;
 - each internal definition (`internal`), called directly by `dbt.<name>`, is
   defined once, takes the entry's parameters and only renders them.
 
@@ -213,21 +216,38 @@ def implementation_problem(name, params, body):
 
 def reviewed_calls(params, body):
     """The calls in the Jinja of a reviewed implementation, as
-    `{("dbt" | "unqualified", name)}`, or a problem."""
-    tags = []
+    `{("dbt" | "unqualified", name)}`, or a problem.
+
+    Besides its parameters, the Jinja may name the local values it sets with
+    a block `set` of a name other than `dbt` and the parameters, after
+    setting them, and `return` one of them as the whole of a tag."""
+    local = set()
+    calls = set()
     for match in TAG.finditer(body):
+        text = match.group(0)
         tag = match.group(1) if match.group(1) is not None else match.group(2)
         found = tokens(tag, REVIEWED_TOKEN)
         if found is None:
-            return f"unexpected syntax in {match.group(0)!r}"
-        tags.append((match.group(0), found))
-    local = {
-        found[1][1]
-        for _, found in tags
-        if len(found) > 1 and found[0] == ("name", "set") and found[1][0] == "name"
-    }
-    calls = set()
-    for text, found in tags:
+            return f"unexpected syntax in {text!r}"
+        if found and found[0] == ("name", "set"):
+            if match.group(2) is None or len(found) != 2 or found[1][0] != "name":
+                return f"sets other than a block in {text!r}"
+            target = found[1][1]
+            if target in params or target in REVIEWED_KEYWORDS or target == "dbt" or "." in target:
+                return f"sets {target!r} in {text!r}"
+            local.add(target)
+            continue
+        if found and found[0] == ("name", "return"):
+            if (
+                match.group(1) is None
+                or len(found) != 4
+                or found[1] != ("punct", "(")
+                or found[2][0] != "name"
+                or found[2][1] not in local
+                or found[3] != ("punct", ")")
+            ):
+                return f"returns something else in {text!r}"
+            continue
         for index, (kind, value) in enumerate(found):
             before = found[index - 1] if index else None
             after = found[index + 1] if index + 1 < len(found) else None
@@ -239,17 +259,9 @@ def reviewed_calls(params, body):
                 continue
             if before == ("punct", "|"):
                 return f"uses the filter {value!r} in {text!r}"
-            if value == "return":
-                returned = found[index + 2] if index + 2 < len(found) else None
-                closing = found[index + 3] if index + 3 < len(found) else None
-                direct = returned is not None and returned[1].startswith("dbt.")
-                if not called or not (
-                    direct or (returned and returned[1] in local and closing == ("punct", ")"))
-                ):
-                    return f"returns something else in {text!r}"
-            elif value.startswith("dbt.") and value.count(".") == 1 and called:
+            if value.startswith("dbt.") and value.count(".") == 1 and called:
                 calls.add(("dbt", value[4:]))
-            elif "." in value:
+            elif "." in value or value in ("return", "set"):
                 return f"uses {value!r} in {text!r}"
             elif value in params or value in local or value in REVIEWED_KEYWORDS:
                 if called:
@@ -261,21 +273,43 @@ def reviewed_calls(params, body):
     return calls
 
 
-def reviewed_problem(entry, key, body, definitions):
+def direct_targets(name, entry):
+    """The definitions a reviewed implementation may call as `dbt.<name>()`:
+    the `default__` implementation and the internal definitions, which
+    dispatch nothing."""
+    return {("dbt", f"default__{name}")} | entry.internal
+
+
+def terminal_problem(body):
+    """Whether a definition called directly calls a macro itself."""
+    for match in TAG.finditer(body):
+        tag = match.group(1) if match.group(1) is not None else match.group(2)
+        if re.search(r"\bdbt\.", tag):
+            return f"calls a macro in {match.group(0)!r}"
+    return None
+
+
+def reviewed_problem(name, entry, key, body, definitions):
     digest, declared = entry.reviewed[key]
     if hashlib.sha256(body.encode()).hexdigest() != digest:
         return "the body is not the one reviewed"
     calls = reviewed_calls(entry.params, body)
     if isinstance(calls, str):
         return calls
-    expected = {(CALL_KINDS.get(kind, kind), name) for kind, name in declared}
+    expected = {(CALL_KINDS.get(kind, kind), callee) for kind, callee in declared}
     if calls != expected:
         return f"calls {sorted(calls)}, not the declared {sorted(expected)}"
-    for kind, name in sorted(declared):
-        if kind == "Dbt" and ("dbt", name) not in entry.audited | entry.internal:
-            return f"calls dbt.{name}, which the entry does not audit"
-        if kind == "Undefined" and any(defined == name for _, defined in definitions):
-            return f"{name!r} is defined by a bundled package"
+    for kind, callee in sorted(declared):
+        if kind == "Dbt":
+            target = ("dbt", callee)
+            if target not in direct_targets(name, entry):
+                return f"calls dbt.{callee}, which is not a default or internal definition"
+            found = definitions.get(target, [])
+            problem = terminal_problem(found[0][1]) if len(found) == 1 else "is not defined once"
+            if problem:
+                return f"dbt.{callee} {problem}"
+        if kind == "Undefined" and any(defined == callee for _, defined in definitions):
+            return f"{callee!r} is defined by a bundled package"
     return None
 
 
@@ -322,7 +356,7 @@ def main(path):
             if key[1] == name:
                 problem = wrapper_problem(name, params, body)
             elif key in entry.reviewed:
-                problem = reviewed_problem(entry, key, body, definitions)
+                problem = reviewed_problem(name, entry, key, body, definitions)
             else:
                 problem = implementation_problem(name, params, body)
             if problem:
