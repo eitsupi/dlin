@@ -327,7 +327,8 @@ fn expand_yaml_names(abs_path: &Path) -> Vec<YamlName> {
 }
 
 /// Expand SQL paths to unique IDs and YAML paths to resource names for focus
-/// lookup. Return an error when an SQL path matches multiple nodes.
+/// lookup. Return an error when an SQL path matches multiple nodes, or when
+/// there are inputs but none of them selects anything.
 ///
 /// `cwd` is the working directory used to resolve relative file paths (e.g.
 /// paths from `git diff --name-only`).  This may differ from `project_dir`
@@ -388,6 +389,11 @@ pub fn resolve_stdin_inputs(
         }
     }
 
+    // Inputs that select nothing must not fall back to the whole project,
+    // which is what no input means.
+    if names.is_empty() && !lines.is_empty() {
+        return Err(DbtLineageError::NoNodesForInputs(lines.to_vec()).into());
+    }
     Ok(names)
 }
 
@@ -808,6 +814,17 @@ models:
         let lines = vec!["models/schema.yml".to_string()];
         let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
         assert_eq!(result, vec!["orders"]);
+
+        // Skipping the only entry selects nothing rather than everything.
+        fs::write(
+            tmp.path().join("models/schema.yml"),
+            r#"
+models:
+  - name: report
+"#,
+        )
+        .unwrap();
+        assert!(resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).is_err());
     }
 
     #[test]
@@ -817,9 +834,31 @@ models:
         let graph = LineageGraph::new();
 
         // Files with path separators and non-dbt extensions are ignored
-        let lines = vec!["docs/README.md".to_string(), "seeds/data.csv".to_string()];
+        let lines = vec![
+            "docs/README.md".to_string(),
+            "seeds/data.csv".to_string(),
+            "stg_orders".to_string(),
+        ];
         let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result, vec!["stg_orders"]);
+    }
+
+    #[test]
+    fn test_resolve_stdin_inputs_selecting_nothing_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_resolved_paths(tmp.path());
+        let graph = LineageGraph::new();
+
+        let lines: Vec<String> = ["docs/README.md", "a/b.md", "c/d.md", "e/f.md"]
+            .map(String::from)
+            .to_vec();
+        let error = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "no nodes found for the given inputs: docs/README.md, a/b.md, c/d.md and 1 more"
+        );
     }
 
     #[test]

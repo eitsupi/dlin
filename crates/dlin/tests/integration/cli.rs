@@ -460,44 +460,60 @@ fn test_stdin_model_name() {
     );
 }
 
-#[test]
-fn test_stdin_ignores_non_dbt_files() {
+/// Run `dlin <args>` on the fixture with `stdin` piped in.
+fn run_with_stdin(args: &[&str], stdin: &[u8]) -> std::process::Output {
+    use std::io::Write;
     let fixture = super::fixture_dir();
-    let output = Command::new(binary_path())
-        .args([
-            "graph",
-            "--project-dir",
-            fixture.to_str().unwrap(),
-            "--output",
-            "plain",
-            "--upstream",
-            "0",
-            "--downstream",
-            "0",
-        ])
+    let mut child = Command::new(binary_path())
+        .args(args)
+        .args(["--project-dir", fixture.to_str().unwrap()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("Failed to spawn binary");
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().unwrap()
+}
 
-    use std::io::Write;
-    let mut child = output;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"docs/README.md\nsome/config.toml\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+#[test]
+fn test_stdin_selecting_no_node_is_an_error() {
+    // Inputs that select nothing do not fall back to the whole project.
+    for command in [
+        &["graph", "--output", "plain"][..],
+        &["list"][..],
+        &["impact"][..],
+    ] {
+        let output = run_with_stdin(command, b"docs/README.md\nsome/config.toml\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command:?} should fail");
+        assert!(output.stdout.is_empty(), "{command:?}");
+        assert!(
+            stderr
+                .contains("no nodes found for the given inputs: docs/README.md, some/config.toml"),
+            "{command:?}: {stderr}"
+        );
+    }
+}
 
+#[test]
+fn test_stdin_ignores_non_dbt_files_beside_a_node() {
+    let model = super::fixture_dir().join("models/staging/stg_orders.sql");
+    let stdin = format!("docs/README.md\n{}\n", model.display());
+    let output = run_with_stdin(&["list", "--output", "plain"], stdin.as_bytes());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success());
-    // All inputs were ignored, so with no focus models, full graph is shown
+    assert_eq!(stdout, "model\tstg_orders\n");
+}
+
+#[test]
+fn test_no_input_shows_the_whole_project() {
+    let output = run_with_stdin(&["list", "--output", "plain"], b"");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
     assert!(
-        stdout.contains("stg_orders"),
-        "Should show full graph when all stdin lines are ignored: {}",
-        stdout
+        stdout.contains("stg_orders") && stdout.contains("customers"),
+        "{stdout}"
     );
 }
 
