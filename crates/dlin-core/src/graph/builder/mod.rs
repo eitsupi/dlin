@@ -376,16 +376,22 @@ fn file_stem_str(path: &Path) -> String {
 /// `process_sql_edges` does not extract them again.
 type ModelDependencies = HashMap<PathBuf, DependencyExtraction>;
 
-/// Result of parallel extraction for a single model SQL file
+/// Result of parallel extraction for a single model or analysis SQL file
 struct ModelExtraction {
     sql_path: PathBuf,
     model_name: String,
+    /// Whether the file is under `analysis-paths`.
+    analysis: bool,
     extraction: Option<DependencyExtraction>,
     columns: Vec<String>,
 }
 
-/// Create nodes for model SQL files (with duplicate detection).
+/// Create nodes for model and analysis SQL files (with duplicate detection).
 /// Returns the extracted refs/sources (for `process_sql_edges`).
+///
+/// An analysis gets an `analysis.` unique_id, as in a manifest, so that
+/// `ref()` does not resolve to it. It keeps `NodeType::Model`, as manifest
+/// mode does, and takes no metadata from `models:` YAML.
 ///
 /// `stem_to_versioned` maps SQL file stems to `(versioned_unique_id, base_model_name)`.
 /// When a file stem is present in this map, the node is registered under the
@@ -404,8 +410,12 @@ fn process_model_files(
     // Parallel phase: read and extract the files concurrently.
     let extractions: Vec<ModelExtraction> = files
         .model_sql_files
+        .iter()
+        .map(|path| (path, false))
+        .chain(files.analysis_sql_files.iter().map(|path| (path, true)))
+        .collect::<Vec<_>>()
         .par_iter()
-        .map(|sql_path| {
+        .map(|&(sql_path, analysis)| {
             let sql_bytes = std::fs::read(sql_path).ok();
             let sql_content = sql_bytes
                 .as_deref()
@@ -413,6 +423,7 @@ fn process_model_files(
             ModelExtraction {
                 sql_path: sql_path.clone(),
                 model_name: file_stem_str(sql_path),
+                analysis,
                 extraction: sql_content.map(|content| {
                     crate::parser::jinja::interp::extract_model_dependencies(content, library, vars)
                 }),
@@ -422,19 +433,21 @@ fn process_model_files(
         .collect();
 
     // Sequential phase: insert nodes into the graph
-    let mut model_name_paths: HashMap<String, std::path::PathBuf> = HashMap::new();
+    let mut model_name_paths: HashMap<(bool, String), std::path::PathBuf> = HashMap::new();
     let mut dependencies: ModelDependencies = HashMap::new();
 
     for me in extractions {
-        if let Some(existing_path) = model_name_paths.get(&me.model_name) {
+        let key = (me.analysis, me.model_name.clone());
+        if let Some(existing_path) = model_name_paths.get(&key) {
             crate::warn!(
-                "duplicate model name '{}' in {} and {}",
+                "duplicate {} name '{}' in {} and {}",
+                if me.analysis { "analysis" } else { "model" },
                 me.model_name,
                 existing_path.display(),
                 me.sql_path.display()
             );
         }
-        model_name_paths.insert(me.model_name.clone(), me.sql_path.clone());
+        model_name_paths.insert(key, me.sql_path.clone());
 
         let sql_config = match me.extraction {
             Some(ext) => {
@@ -446,23 +459,28 @@ fn process_model_files(
         };
 
         // Resolve versioned unique_id and base model name for YAML metadata lookup.
-        let (unique_id, label, meta_key) =
-            if let Some((versioned_id, base_name)) = stem_to_versioned.get(&me.model_name) {
-                (
-                    versioned_id.clone(),
-                    // label: e.g. "my_model.v2"
-                    versioned_id
-                        .strip_prefix("model.")
-                        .unwrap_or(versioned_id)
-                        .to_string(),
-                    base_name.as_str(),
-                )
-            } else {
-                let uid = format!("model.{}", me.model_name);
-                (uid, me.model_name.clone(), me.model_name.as_str())
-            };
+        let (unique_id, label, meta_key) = if me.analysis {
+            (
+                format!("analysis.{}", me.model_name),
+                me.model_name.clone(),
+                None,
+            )
+        } else if let Some((versioned_id, base_name)) = stem_to_versioned.get(&me.model_name) {
+            (
+                versioned_id.clone(),
+                // label: e.g. "my_model.v2"
+                versioned_id
+                    .strip_prefix("model.")
+                    .unwrap_or(versioned_id)
+                    .to_string(),
+                Some(base_name.as_str()),
+            )
+        } else {
+            let uid = format!("model.{}", me.model_name);
+            (uid, me.model_name.clone(), Some(me.model_name.as_str()))
+        };
 
-        let yaml_meta = model_meta.get(meta_key);
+        let yaml_meta = meta_key.and_then(|key| model_meta.get(key));
 
         let materialization = sql_config
             .materialized
@@ -558,6 +576,7 @@ fn process_sql_edges(
         .model_sql_files
         .iter()
         .map(|p| (p, "model"))
+        .chain(files.analysis_sql_files.iter().map(|p| (p, "analysis")))
         .chain(files.snapshot_sql_files.iter().map(|p| (p, "snapshot")))
         .chain(files.test_sql_files.iter().map(|p| (p, "test")))
         .collect();
@@ -569,7 +588,7 @@ fn process_sql_edges(
     let pending: Vec<&std::path::PathBuf> = all_sql_files
         .iter()
         .filter(|(path, file_type)| match *file_type {
-            "model" => false,
+            "model" | "analysis" => false,
             "test" => true,
             _ => gb
                 .node_map

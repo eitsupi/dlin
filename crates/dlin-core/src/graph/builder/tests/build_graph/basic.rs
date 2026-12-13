@@ -668,3 +668,85 @@ snapshots:
     .map(|(id, path)| (id.to_string(), Some(std::path::PathBuf::from(path))));
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn test_build_graph_gives_analyses_their_own_unique_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project_dir = tmp.path().to_path_buf();
+    let models_dir = project_dir.join("models");
+    let analyses_dir = project_dir.join("analyses");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&analyses_dir).unwrap();
+    std::fs::write(models_dir.join("orders.sql"), r#"select 1 as id"#).unwrap();
+    std::fs::write(
+        models_dir.join("report.sql"),
+        r#"select * from {{ ref('orders_summary') }}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        analyses_dir.join("orders_summary.sql"),
+        r#"select * from {{ ref('orders') }}"#,
+    )
+    .unwrap();
+
+    let files = DiscoveredFiles {
+        model_sql_files: vec![models_dir.join("orders.sql"), models_dir.join("report.sql")],
+        analysis_sql_files: vec![analyses_dir.join("orders_summary.sql")],
+        ..Default::default()
+    };
+    let graph = build_graph(&project_dir, "test_project", &files, &HashMap::new()).unwrap();
+    let find = |unique_id: &str| {
+        graph
+            .node_indices()
+            .find(|&idx| graph[idx].unique_id == unique_id)
+    };
+
+    // An analysis keeps the manifest's resource prefix and the model type,
+    // as in manifest mode, and its dependencies are still extracted.
+    let analysis = find("analysis.orders_summary").expect("analysis node");
+    assert_eq!(graph[analysis].node_type, NodeType::Model);
+    assert_eq!(graph[analysis].label, "orders_summary");
+    assert!(graph.contains_edge(find("model.orders").unwrap(), analysis));
+
+    // dbt cannot ref an analysis, so the ref stays unresolved.
+    let phantom = find("model.orders_summary").expect("unresolved ref");
+    assert_eq!(graph[phantom].node_type, NodeType::Phantom);
+    assert!(graph.contains_edge(phantom, find("model.report").unwrap()));
+}
+
+#[test]
+fn test_build_graph_allows_analysis_and_model_with_same_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project_dir = tmp.path().to_path_buf();
+    let models_dir = project_dir.join("models");
+    let analyses_dir = project_dir.join("analyses");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&analyses_dir).unwrap();
+    std::fs::write(models_dir.join("orders.sql"), r#"select 1 as id"#).unwrap();
+    std::fs::write(
+        analyses_dir.join("orders.sql"),
+        r#"select * from {{ ref('orders') }}"#,
+    )
+    .unwrap();
+
+    let files = DiscoveredFiles {
+        model_sql_files: vec![models_dir.join("orders.sql")],
+        analysis_sql_files: vec![analyses_dir.join("orders.sql")],
+        ..Default::default()
+    };
+    let graph = build_graph(&project_dir, "test_project", &files, &HashMap::new()).unwrap();
+    let find = |unique_id: &str| {
+        graph
+            .node_indices()
+            .find(|&idx| graph[idx].unique_id == unique_id)
+            .unwrap()
+    };
+    let model = find("model.orders");
+    let analysis = find("analysis.orders");
+    assert_eq!(
+        graph[model].file_path.as_deref(),
+        Some(std::path::Path::new("models/orders.sql"))
+    );
+    assert!(graph.contains_edge(model, analysis));
+    assert_eq!(graph.node_count(), 2);
+}
