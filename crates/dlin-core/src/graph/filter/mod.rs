@@ -163,10 +163,10 @@ pub fn resolve_focus_nodes(graph: &LineageGraph, names: &[String]) -> Result<Vec
             let analyses = analyses_shadowed_by(graph, name, idx);
             if !analyses.is_empty() {
                 crate::warn!(
-                    "'{}' selects {}; use {} for the analysis of the same name.",
+                    "'{}' selects {}; select an analysis of the same name by its unique ID: {}",
                     name,
                     graph[idx].unique_id,
-                    analyses.join(" or ")
+                    analyses.join(", ")
                 );
             }
             indices.push(idx);

@@ -1017,7 +1017,7 @@ fn bare_name_shared_by_a_model_and_an_analysis_selects_the_model_with_a_warning(
     assert_eq!(String::from_utf8_lossy(&output.stdout), "model\torders\n");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(
-            "'orders' selects model.orders; use analysis.orders for the analysis of the same name."
+            "'orders' selects model.orders; select an analysis of the same name by its unique ID: analysis.orders"
         ),
         "{:?}",
         output.stderr
@@ -1065,5 +1065,58 @@ models:
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "analysis\treport\n"
+    );
+}
+
+#[test]
+fn bare_name_warning_lists_analyses_of_every_package_in_manifest_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest = tmp.path().join("manifest.json");
+    std::fs::write(
+        &manifest,
+        r#"{
+            "metadata": {},
+            "nodes": {
+                "model.shop.orders": {"unique_id":"model.shop.orders","name":"orders","resource_type":"model"},
+                "analysis.shop.orders": {"unique_id":"analysis.shop.orders","name":"orders","resource_type":"analysis"},
+                "analysis.erp.orders": {"unique_id":"analysis.erp.orders","name":"orders","resource_type":"analysis"}
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let run = |name: &str| {
+        Command::new(binary_path())
+            .args([
+                "list",
+                name,
+                "--source",
+                "manifest",
+                "--no-cache",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap()
+    };
+
+    let output = run("orders");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "model\torders\n");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "'orders' selects model.shop.orders; select an analysis of the same name by its unique ID: analysis.erp.orders, analysis.shop.orders"
+        ),
+        "{:?}",
+        output.stderr
+    );
+
+    let output = run("model.shop.orders");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("analysis of the same name"),
+        "{:?}",
+        output.stderr
     );
 }

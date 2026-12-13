@@ -800,6 +800,7 @@ models:
   - name: orders
   - name: daily
   - name: weekly
+  - name: legacy
   - name: report
 "#,
         )
@@ -814,6 +815,8 @@ models:
         let mut weekly = make_node("model.weekly.v2", "weekly.v2", NodeType::Phantom);
         weekly.aliases = vec!["model.weekly".to_string()];
         graph.add_node(weekly);
+        // So does a model that is gone but still referenced by `ref()`.
+        graph.add_node(make_node("model.legacy", "legacy", NodeType::Phantom));
         // The model `report` is missing; other resources have its name.
         graph.add_node(make_node("analysis.report", "report", NodeType::Analysis));
         graph.add_node(make_node("seed.report", "report", NodeType::Seed));
@@ -822,7 +825,12 @@ models:
         let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
         assert_eq!(
             result,
-            ["model.orders", "model.daily.v2", "model.weekly.v2"]
+            [
+                "model.orders",
+                "model.daily.v2",
+                "model.weekly.v2",
+                "model.legacy"
+            ]
         );
 
         // Skipping the only entry selects nothing rather than everything.

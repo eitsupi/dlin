@@ -479,6 +479,45 @@ fn test_lookup_keeps_phantoms_at_one_stage_ambiguous() {
 }
 
 #[test]
+fn test_lookup_holds_phantom_stages_until_a_real_node_or_the_end() {
+    let mut g = LineageGraph::new();
+    for id in ["model.report.v1", "model.report.v2"] {
+        let mut node = make_node(id, id, NodeType::Phantom, None, vec![]);
+        node.aliases = vec!["model.report".to_string()];
+        g.add_node(node);
+    }
+    let mut first = make_node(
+        "model.daily.v2",
+        "daily.v2",
+        NodeType::Phantom,
+        None,
+        vec![],
+    );
+    first.aliases = vec!["model.daily".to_string()];
+    let first = g.add_node(first);
+    // A later stage with only phantoms does not replace the first group.
+    g.add_node(make_node(
+        "model.pkg.daily",
+        "daily",
+        NodeType::Phantom,
+        None,
+        vec![],
+    ));
+    assert_eq!(resolve_node_by_name(&g, "daily").unwrap(), first);
+
+    // Several phantoms at an earlier stage are not ambiguous when a later
+    // stage has a real node.
+    let analysis = g.add_node(make_node(
+        "analysis.report",
+        "report",
+        NodeType::Analysis,
+        None,
+        vec![],
+    ));
+    assert_eq!(resolve_node_by_name(&g, "report").unwrap(), analysis);
+}
+
+#[test]
 fn test_model_lookup_considers_only_models() {
     let mut g = LineageGraph::new();
     g.add_node(make_node(
