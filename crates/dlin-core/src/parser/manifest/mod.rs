@@ -313,9 +313,8 @@ impl ManifestNode {
 
 /// The classification used while translating dbt resources into graph nodes.
 ///
-/// `NodeType::Model` is not a general fallback here. Analyses historically
-/// participate in model-level lineage as Model nodes; other unsupported kinds
-/// such as operations remain Unknown rather than being presented as models.
+/// `NodeType::Model` is not a general fallback here. Unsupported kinds such
+/// as operations remain Unknown rather than being presented as models.
 /// Unsupported resources are retained by the manifest loader and diagnosed by the
 /// report loader, but omitted from the graph. Dependencies whose target is not
 /// represented in the graph are skipped, preserving the historical behavior.
@@ -328,9 +327,8 @@ pub(crate) enum ManifestResourceType {
 pub(crate) fn classify_resource_type(resource_type: &str) -> ManifestResourceType {
     match resource_type {
         "model" => ManifestResourceType::Known(NodeType::Model),
-        // Analyses historically participate in model-level lineage as Model
-        // nodes; column lineage separately checks raw resource_type == "model".
-        "analysis" => ManifestResourceType::Known(NodeType::Model),
+        // Column lineage separately checks raw resource_type == "model".
+        "analysis" => ManifestResourceType::Known(NodeType::Analysis),
         "source" => ManifestResourceType::Known(NodeType::Source),
         "seed" => ManifestResourceType::Known(NodeType::Seed),
         "snapshot" => ManifestResourceType::Known(NodeType::Snapshot),

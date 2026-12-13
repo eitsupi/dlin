@@ -390,8 +390,8 @@ struct ModelExtraction {
 /// Returns the extracted refs/sources (for `process_sql_edges`).
 ///
 /// An analysis gets an `analysis.` unique_id, as in a manifest, so that
-/// `ref()` does not resolve to it. It keeps `NodeType::Model`, as manifest
-/// mode does, and takes no metadata from `models:` YAML.
+/// `ref()` does not resolve to it, and takes no metadata from `models:`
+/// YAML.
 ///
 /// `stem_to_versioned` maps SQL file stems to `(versioned_unique_id, base_model_name)`.
 /// When a file stem is present in this map, the node is registered under the
@@ -508,7 +508,11 @@ fn process_model_files(
         gb.add_node(NodeData {
             unique_id,
             label,
-            node_type: NodeType::Model,
+            node_type: if me.analysis {
+                NodeType::Analysis
+            } else {
+                NodeType::Model
+            },
             file_path: Some(relative_path),
             description: yaml_meta.and_then(|m| m.description.clone()),
             materialization,

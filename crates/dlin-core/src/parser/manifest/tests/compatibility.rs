@@ -40,7 +40,7 @@ fn test_resource_classifier_does_not_fallback_unknown_types_to_model() {
     );
     assert_eq!(
         classify_resource_type("analysis"),
-        ManifestResourceType::Known(NodeType::Model)
+        ManifestResourceType::Known(NodeType::Analysis)
     );
     assert_eq!(
         classify_resource_type("operation"),
@@ -121,7 +121,7 @@ fn test_unknown_manifest_resource_is_reported_and_omitted_from_graph() {
 }
 
 #[test]
-fn analysis_is_a_model_with_ordinary_dependency_edges() {
+fn analysis_is_its_own_type_with_ordinary_dependency_edges() {
     let report = load_manifest_report_from_bytes(
         br#"{
             "metadata": {
@@ -177,7 +177,8 @@ fn analysis_is_a_model_with_ordinary_dependency_edges() {
         .node_indices()
         .find(|&index| graph[index].label == "report")
         .unwrap();
-    assert_eq!(graph[analysis].node_type, NodeType::Model);
+    assert_eq!(graph[analysis].node_type, NodeType::Analysis);
+    assert_eq!(graph[analysis].unique_id, "analysis.proj.report");
     assert!(graph.find_edge(upstream, analysis).is_some());
 }
 

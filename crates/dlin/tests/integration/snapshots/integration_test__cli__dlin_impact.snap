@@ -118,7 +118,7 @@ Options:
 
       --node-type <NODE_TYPES>
           Select downstream node types (comma-separated). Default: all except test.
-          Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query.
+          Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query, analysis.
 
       --accept-gap <CODE:NAMESPACE>
           Accept the unresolved dependencies with reason CODE that name exactly

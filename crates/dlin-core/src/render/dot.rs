@@ -168,6 +168,7 @@ fn node_colors(node_type: NodeType) -> (&'static str, &'static str) {
         NodeType::SemanticModel => ("#16A085", "white"),
         NodeType::Metric => ("#D35400", "white"),
         NodeType::SavedQuery => ("#2980B9", "white"),
+        NodeType::Analysis => ("#7F8C8D", "white"),
         NodeType::Phantom => ("#BDC3C7", "black"),
     }
 }
@@ -551,5 +552,18 @@ mod tests {
         render_dot_to_writer(&graph, &mut buf, Some(GroupBy::NodeType), Direction::TB).unwrap();
         let output = String::from_utf8(buf).unwrap();
         insta::assert_snapshot!(output);
+    }
+
+    #[test]
+    fn test_analysis_is_prefixed_and_colored() {
+        let mut graph = LineageGraph::new();
+        let model = graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        let analysis = graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        graph.add_edge(model, analysis, EdgeData::direct(EdgeType::Ref));
+        let output = render_to_string(&graph);
+        assert!(
+            output.contains(r##""analysis.orders" [label="analysis:orders", fillcolor="#7F8C8D""##)
+        );
+        assert!(output.contains(r##""model.orders" [label="orders", fillcolor="#4A90D9""##));
     }
 }

@@ -11,8 +11,8 @@ use super::exploration::{Exploration, ExplorationGap, ExplorationKind, project_e
 use super::types::*;
 
 /// Resolve a name with canonical ID, alias, label, and ID suffix precedence.
-/// At the first matching stage, a bare name prefers model candidates, and
-/// among them models over analyses, which are kept as models.
+/// At the first matching stage, a bare name prefers real nodes over phantom
+/// ones, and model candidates among them.
 pub fn find_node_by_name(graph: &LineageGraph, name: &str) -> Result<Option<NodeIndex>> {
     let canonical = collect_matches(graph, |node| node.unique_id == name);
     if !canonical.is_empty() {
@@ -60,27 +60,27 @@ fn collect_matches(
         .collect()
 }
 
-/// Whether a node is an analysis. Analyses have the model type until they
-/// get their own, so only their unique_id tells them apart.
-fn is_analysis(node: &NodeData) -> bool {
-    node.unique_id.starts_with("analysis.")
-}
-
 fn lookup_result(
     graph: &LineageGraph,
     name: &str,
     mut matches: Vec<NodeIndex>,
     prefer_model: bool,
 ) -> Result<Option<NodeIndex>> {
+    // An unresolved reference can share its name with a node that `ref()`
+    // cannot reach, such as an analysis.
+    if prefer_model
+        && matches
+            .iter()
+            .any(|&idx| graph[idx].node_type != NodeType::Phantom)
+    {
+        matches.retain(|&idx| graph[idx].node_type != NodeType::Phantom);
+    }
     if prefer_model
         && matches
             .iter()
             .any(|&idx| graph[idx].node_type == NodeType::Model)
     {
         matches.retain(|&idx| graph[idx].node_type == NodeType::Model);
-        if matches.iter().any(|&idx| !is_analysis(&graph[idx])) {
-            matches.retain(|&idx| !is_analysis(&graph[idx]));
-        }
     }
 
     match matches.as_slice() {

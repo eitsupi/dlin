@@ -701,10 +701,10 @@ fn test_build_graph_gives_analyses_their_own_unique_id() {
             .find(|&idx| graph[idx].unique_id == unique_id)
     };
 
-    // An analysis keeps the manifest's resource prefix and the model type,
-    // as in manifest mode, and its dependencies are still extracted.
+    // An analysis keeps the manifest's resource prefix, and its
+    // dependencies are extracted as for a model.
     let analysis = find("analysis.orders_summary").expect("analysis node");
-    assert_eq!(graph[analysis].node_type, NodeType::Model);
+    assert_eq!(graph[analysis].node_type, NodeType::Analysis);
     assert_eq!(graph[analysis].label, "orders_summary");
     assert!(graph.contains_edge(find("model.orders").unwrap(), analysis));
 

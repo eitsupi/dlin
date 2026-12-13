@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use path_slash::PathExt as _;
 
 use crate::error::DbtLineageError;
-use crate::graph::types::LineageGraph;
+use crate::graph::types::{LineageGraph, NodeType};
 use crate::parser::project::{ResolvedPaths, is_sql_file};
 use crate::parser::yaml_schema;
 
@@ -279,8 +279,16 @@ fn resolve_sql_to_unique_id(
     .into())
 }
 
+/// A resource name defined in a YAML schema file.
+#[derive(Debug)]
+enum YamlName {
+    /// An entry under `models:`, which names a model and nothing else.
+    Model(String),
+    Other(String),
+}
+
 /// Parse a YAML schema file and return source and model names defined in it.
-fn expand_yaml_names(abs_path: &Path) -> Vec<String> {
+fn expand_yaml_names(abs_path: &Path) -> Vec<YamlName> {
     let content = match std::fs::read_to_string(abs_path) {
         Ok(c) => c,
         Err(e) => {
@@ -300,20 +308,20 @@ fn expand_yaml_names(abs_path: &Path) -> Vec<String> {
     let mut names = Vec::new();
     for source in &schema.sources {
         for table in &source.tables {
-            names.push(format!("{}.{}", source.name, table.name));
+            names.push(YamlName::Other(format!("{}.{}", source.name, table.name)));
         }
     }
     for model in &schema.models {
-        names.push(model.name.clone());
+        names.push(YamlName::Model(model.name.clone()));
     }
     for sm in &schema.semantic_models {
-        names.push(format!("semantic_model.{}", sm.name));
+        names.push(YamlName::Other(format!("semantic_model.{}", sm.name)));
     }
     for metric in &schema.metrics {
-        names.push(format!("metric.{}", metric.name));
+        names.push(YamlName::Other(format!("metric.{}", metric.name)));
     }
     for sq in &schema.saved_queries {
-        names.push(format!("saved_query.{}", sq.name));
+        names.push(YamlName::Other(format!("saved_query.{}", sq.name)));
     }
     names
 }
@@ -347,6 +355,25 @@ pub fn resolve_stdin_inputs(
             }
             InputLine::YamlFile(abs_path) => {
                 for name in expand_yaml_names(&abs_path) {
+                    let name = match name {
+                        YamlName::Model(name) => {
+                            // A bare name prefers a model, but can match an
+                            // analysis when the model is missing.
+                            if let Ok(Some(idx)) =
+                                crate::graph::filter::find_node_by_name(graph, &name)
+                                && graph[idx].node_type == NodeType::Analysis
+                            {
+                                crate::warn!(
+                                    "no model found for '{}' in {}, skipping.",
+                                    name,
+                                    abs_path.display()
+                                );
+                                continue;
+                            }
+                            name
+                        }
+                        YamlName::Other(name) => name,
+                    };
                     if seen.insert(name.clone()) {
                         names.push(name);
                     }
@@ -598,6 +625,15 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    fn expand_yaml_name_strings(path: &Path) -> Vec<String> {
+        expand_yaml_names(path)
+            .into_iter()
+            .map(|name| match name {
+                YamlName::Model(name) | YamlName::Other(name) => name,
+            })
+            .collect()
+    }
+
     // --- expand_yaml_names tests ---
 
     #[test]
@@ -616,7 +652,7 @@ sources:
         )
         .unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert_eq!(names, vec!["raw.orders", "raw.customers"]);
     }
 
@@ -634,7 +670,7 @@ models:
         )
         .unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert_eq!(names, vec!["stg_orders", "stg_customers"]);
     }
 
@@ -655,7 +691,7 @@ models:
         )
         .unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert_eq!(names, vec!["raw.orders", "stg_orders"]);
     }
 
@@ -680,7 +716,7 @@ saved_queries:
         )
         .unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert!(
             names.contains(&"semantic_model.orders_sm".to_string()),
             "missing semantic_model.orders_sm in {:?}",
@@ -700,7 +736,7 @@ saved_queries:
 
     #[test]
     fn test_expand_yaml_file_not_found() {
-        let names = expand_yaml_names(Path::new("/nonexistent/schema.yml"));
+        let names = expand_yaml_name_strings(Path::new("/nonexistent/schema.yml"));
         assert!(names.is_empty());
     }
 
@@ -710,7 +746,7 @@ saved_queries:
         let yaml_path = tmp.path().join("schema.yml");
         fs::write(&yaml_path, "").unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert!(names.is_empty());
     }
 
@@ -747,6 +783,31 @@ saved_queries:
         let lines = vec!["stg_orders".to_string()];
         let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
         assert_eq!(result, vec!["stg_orders"]);
+    }
+
+    #[test]
+    fn test_resolve_stdin_yaml_model_entry_skips_analysis_of_same_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_resolved_paths(tmp.path());
+        fs::create_dir_all(tmp.path().join("models")).unwrap();
+        fs::write(
+            tmp.path().join("models/schema.yml"),
+            r#"
+models:
+  - name: orders
+  - name: report
+"#,
+        )
+        .unwrap();
+        let mut graph = LineageGraph::new();
+        graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        // The model `report` is missing; only an analysis has its name.
+        graph.add_node(make_node("analysis.report", "report", NodeType::Analysis));
+
+        let lines = vec!["models/schema.yml".to_string()];
+        let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
+        assert_eq!(result, vec!["orders"]);
     }
 
     #[test]
@@ -857,7 +918,7 @@ saved_queries:
         let line = "models/schema.yml";
         match classify_line(line, &paths, tmp.path()) {
             InputLine::YamlFile(abs_path) => {
-                let names = expand_yaml_names(&abs_path);
+                let names = expand_yaml_name_strings(&abs_path);
                 assert_eq!(names, vec!["raw.orders"]);
             }
             other => panic!(
@@ -902,7 +963,7 @@ saved_queries:
                     }
                 }
                 InputLine::YamlFile(abs) => {
-                    result.extend(expand_yaml_names(&abs));
+                    result.extend(expand_yaml_name_strings(&abs));
                 }
                 InputLine::ModelName(name) => result.push(name),
                 InputLine::Ignore => {}

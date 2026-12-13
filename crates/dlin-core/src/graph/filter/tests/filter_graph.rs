@@ -390,7 +390,6 @@ fn upstream_exploration_reports_project_scopes_except_manifest_dependencies() {
 
 #[test]
 fn test_lookup_prefers_model_over_analysis_with_same_name() {
-    // Both modes keep analyses as models, with an `analysis.` unique_id.
     for (model_id, analysis_id) in [
         ("model.orders", "analysis.orders"),
         ("model.package.orders", "analysis.package.orders"),
@@ -399,7 +398,7 @@ fn test_lookup_prefers_model_over_analysis_with_same_name() {
         let analysis = g.add_node(make_node(
             analysis_id,
             "orders",
-            NodeType::Model,
+            NodeType::Analysis,
             None,
             vec![],
         ));
@@ -411,12 +410,35 @@ fn test_lookup_prefers_model_over_analysis_with_same_name() {
 }
 
 #[test]
-fn test_lookup_finds_analysis_by_bare_name_without_model() {
+fn test_lookup_prefers_real_node_over_phantom_with_same_name() {
+    // `ref('report')` cannot resolve to the analysis, so it leaves a phantom.
     let mut g = LineageGraph::new();
     let analysis = g.add_node(make_node(
+        "analysis.report",
+        "report",
+        NodeType::Analysis,
+        None,
+        vec![],
+    ));
+    let phantom = g.add_node(make_node(
+        "model.report",
+        "report",
+        NodeType::Phantom,
+        None,
+        vec![],
+    ));
+
+    assert_eq!(resolve_node_by_name(&g, "report").unwrap(), analysis);
+    assert_eq!(resolve_node_by_name(&g, "model.report").unwrap(), phantom);
+}
+
+#[test]
+fn test_lookup_keeps_analysis_and_other_real_node_ambiguous() {
+    let mut g = LineageGraph::new();
+    g.add_node(make_node(
         "analysis.orders_summary",
         "orders_summary",
-        NodeType::Model,
+        NodeType::Analysis,
         None,
         vec![],
     ));
@@ -428,8 +450,10 @@ fn test_lookup_finds_analysis_by_bare_name_without_model() {
         vec![],
     ));
 
-    assert_eq!(
-        resolve_node_by_name(&g, "orders_summary").unwrap(),
-        analysis
-    );
+    let error = find_node_by_name(&g, "orders_summary").unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<DbtLineageError>(),
+        Some(DbtLineageError::AmbiguousNodeName { candidates, .. })
+            if candidates == &["analysis.orders_summary", "seed.orders_summary"]
+    ));
 }

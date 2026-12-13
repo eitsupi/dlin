@@ -203,7 +203,8 @@ Examples:
         value_delimiter = ',',
         long_help = "\
 Filter output by node type (comma-separated). Default: all types.
-Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query.
+Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query, analysis.
+Unlike `dbt ls`, the default includes analyses.
 
 NOTE: In sql mode, generic tests are inferred from YAML declarations
 with dlin-specific IDs. Use --source manifest for exact dependency resolution."

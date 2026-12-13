@@ -15,6 +15,7 @@ expression: output
     "semantic_model": 0,
     "metric": 0,
     "saved_query": 0,
+    "analysis": 0,
     "phantom": 0,
     "total": 12
   },

@@ -141,7 +141,7 @@ Examples:
             value_delimiter = ',',
             value_parser = parse_impact_node_type,
             long_help = "Select downstream node types (comma-separated). Default: all except test.
-Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query."
+Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query, analysis."
         )]
         node_types: Option<Vec<NodeType>>,
 

@@ -105,6 +105,7 @@ pub(crate) fn render_mermaid_to_writer<W: Write>(
         ("semantic_model", "fill:#16A085,stroke:#333,color:#fff"),
         ("metric", "fill:#D35400,stroke:#333,color:#fff"),
         ("saved_query", "fill:#2980B9,stroke:#333,color:#fff"),
+        ("analysis", "fill:#7F8C8D,stroke:#333,color:#fff"),
         ("phantom", "fill:#BDC3C7,stroke:#333,color:#000"),
     ];
     for (name, style) in &class_defs {
@@ -187,6 +188,12 @@ fn write_nodes_grouped_by_directory<W: Write>(
 /// When `show_columns` is true and the node has columns, the label includes
 /// a `---` text separator followed by the comma-separated column list.
 fn node_label(node: &NodeData, show_columns: bool) -> String {
+    // Other types are told apart by shape and color, but an analysis shares
+    // its name space with models, so it keeps its prefix.
+    let name = match node.node_type {
+        NodeType::Analysis => node.display_name(),
+        _ => node.label.clone(),
+    };
     if show_columns && !node.columns.is_empty() {
         // `---` is rendered as literal text in flowchart labels (not a graphical
         // rule), but serves as a clear visual separator between the node name
@@ -194,11 +201,11 @@ fn node_label(node: &NodeData, show_columns: bool) -> String {
         let cols = node.columns.join(", ");
         format!(
             "{}<br/>---<br/>{}",
-            super::mermaid_escape(&node.label),
+            super::mermaid_escape(&name),
             super::mermaid_escape(&cols)
         )
     } else {
-        super::mermaid_escape(&node.label)
+        super::mermaid_escape(&name)
     }
 }
 
@@ -216,6 +223,7 @@ fn node_shape(node: &NodeData, show_columns: bool) -> String {
         NodeType::SemanticModel | NodeType::Metric | NodeType::SavedQuery => {
             format!(r#"{id}["{label}"]"#)
         }
+        NodeType::Analysis => format!(r#"{id}[["{label}"]]"#),
         NodeType::Phantom => format!(r#"{id}("{label}")"#),
     }
 }
@@ -720,5 +728,18 @@ mod tests {
         );
         assert_eq!(super::super::mermaid_escape("a<b>c"), "a#lt;b#gt;c");
         assert_eq!(super::super::mermaid_escape("col#1"), "col#num;1");
+    }
+
+    #[test]
+    fn test_analysis_is_prefixed_shaped_and_classed() {
+        let mut graph = LineageGraph::new();
+        let model = graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        let analysis = graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        graph.add_edge(model, analysis, EdgeData::direct(EdgeType::Ref));
+        let output = render_to_string(&graph);
+        assert!(output.contains(r#"analysis_orders[["analysis:orders"]]"#));
+        assert!(output.contains(r#"model_orders["orders"]"#));
+        assert!(output.contains("classDef analysis fill:#7F8C8D"));
+        assert!(output.contains("class analysis_orders analysis"));
     }
 }

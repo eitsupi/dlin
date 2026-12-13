@@ -1364,3 +1364,17 @@ fn tools_take_arguments_as_an_object() {
         assert_eq!(err, (-32602, "arguments must be an object".to_string()));
     }
 }
+
+#[test]
+fn every_node_type_filter_offers_the_same_types() {
+    let expected = json!(dlin_core::graph::filter::KNOWN_NODE_TYPE_LABELS);
+    assert!(expected.as_array().unwrap().contains(&json!("analysis")));
+    let mut filters = 0;
+    for tool in tools() {
+        if let Some(items) = tool["inputSchema"]["properties"]["node_types"].get("items") {
+            assert_eq!(items["enum"], expected, "{}", tool["name"]);
+            filters += 1;
+        }
+    }
+    assert_eq!(filters, 3);
+}
