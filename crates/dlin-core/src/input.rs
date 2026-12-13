@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use path_slash::PathExt as _;
 
 use crate::error::DbtLineageError;
-use crate::graph::types::{LineageGraph, NodeType};
+use crate::graph::types::LineageGraph;
 use crate::parser::project::{ResolvedPaths, is_sql_file};
 use crate::parser::yaml_schema;
 
@@ -358,20 +358,17 @@ pub fn resolve_stdin_inputs(
                 for name in expand_yaml_names(&abs_path) {
                     let name = match name {
                         YamlName::Model(name) => {
-                            // A bare name prefers a model, but can match an
-                            // analysis when the model is missing.
-                            if let Ok(Some(idx)) =
-                                crate::graph::filter::find_node_by_name(graph, &name)
-                                && graph[idx].node_type == NodeType::Analysis
-                            {
-                                crate::warn!(
-                                    "no model found for '{}' in {}, skipping.",
-                                    name,
-                                    abs_path.display()
-                                );
-                                continue;
+                            match crate::graph::filter::find_model_by_name(graph, &name)? {
+                                Some(idx) => graph[idx].unique_id.clone(),
+                                None => {
+                                    crate::warn!(
+                                        "no model found for '{}' in {}, skipping.",
+                                        name,
+                                        abs_path.display()
+                                    );
+                                    continue;
+                                }
                             }
-                            name
                         }
                         YamlName::Other(name) => name,
                     };
@@ -792,7 +789,7 @@ saved_queries:
     }
 
     #[test]
-    fn test_resolve_stdin_yaml_model_entry_skips_analysis_of_same_name() {
+    fn test_resolve_stdin_yaml_model_entry_selects_only_models() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = make_resolved_paths(tmp.path());
         fs::create_dir_all(tmp.path().join("models")).unwrap();
@@ -801,6 +798,8 @@ saved_queries:
             r#"
 models:
   - name: orders
+  - name: daily
+  - name: weekly
   - name: report
 "#,
         )
@@ -808,12 +807,23 @@ models:
         let mut graph = LineageGraph::new();
         graph.add_node(make_node("model.orders", "orders", NodeType::Model));
         graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
-        // The model `report` is missing; only an analysis has its name.
+        let mut daily = make_node("model.daily.v2", "daily_v2", NodeType::Model);
+        daily.aliases = vec!["model.daily".to_string()];
+        graph.add_node(daily);
+        // A declared version whose SQL is missing stays reachable.
+        let mut weekly = make_node("model.weekly.v2", "weekly.v2", NodeType::Phantom);
+        weekly.aliases = vec!["model.weekly".to_string()];
+        graph.add_node(weekly);
+        // The model `report` is missing; other resources have its name.
         graph.add_node(make_node("analysis.report", "report", NodeType::Analysis));
+        graph.add_node(make_node("seed.report", "report", NodeType::Seed));
 
         let lines = vec!["models/schema.yml".to_string()];
         let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
-        assert_eq!(result, vec!["orders"]);
+        assert_eq!(
+            result,
+            ["model.orders", "model.daily.v2", "model.weekly.v2"]
+        );
 
         // Skipping the only entry selects nothing rather than everything.
         fs::write(
@@ -824,7 +834,42 @@ models:
 "#,
         )
         .unwrap();
-        assert!(resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).is_err());
+        let error =
+            resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<DbtLineageError>(),
+            Some(DbtLineageError::NoNodesForInputs(_))
+        ));
+    }
+
+    #[test]
+    fn test_resolve_stdin_yaml_model_entry_in_several_packages_is_ambiguous() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_resolved_paths(tmp.path());
+        fs::create_dir_all(tmp.path().join("models")).unwrap();
+        fs::write(
+            tmp.path().join("models/schema.yml"),
+            r#"
+models:
+  - name: orders
+"#,
+        )
+        .unwrap();
+        let mut graph = LineageGraph::new();
+        for id in ["model.shop.orders", "model.erp.orders"] {
+            let mut node = make_node(id, "orders", NodeType::Model);
+            node.aliases = vec!["model.orders".to_string()];
+            graph.add_node(node);
+        }
+
+        let lines = vec!["models/schema.yml".to_string()];
+        let error =
+            resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<DbtLineageError>(),
+            Some(DbtLineageError::AmbiguousNodeName { candidates, .. })
+                if candidates == &["model.erp.orders", "model.shop.orders"]
+        ));
     }
 
     #[test]

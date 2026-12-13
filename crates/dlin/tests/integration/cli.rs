@@ -989,3 +989,81 @@ fn sql_path_selects_the_exact_node_across_cli_commands() {
     );
     assert_eq!(result[2]["errors"][0]["kind"], "model_not_found");
 }
+
+#[test]
+fn bare_name_shared_by_a_model_and_an_analysis_selects_the_model_with_a_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    std::fs::create_dir_all(project.join("analyses")).unwrap();
+    std::fs::write(
+        project.join("dbt_project.yml"),
+        "name: shop\nprofile: shop\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("models/orders.sql"), "select 1 as id").unwrap();
+    std::fs::write(project.join("analyses/orders.sql"), "select 1 as id").unwrap();
+
+    let run = |name: &str| {
+        Command::new(binary_path())
+            .args(["list", name, "--project-dir"])
+            .arg(project)
+            .output()
+            .unwrap()
+    };
+
+    let output = run("orders");
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "model\torders\n");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "'orders' selects model.orders; use analysis.orders for the analysis of the same name."
+        ),
+        "{:?}",
+        output.stderr
+    );
+
+    let output = run("analysis.orders");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "analysis\torders\n"
+    );
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+}
+
+#[test]
+fn bare_name_selects_an_analysis_over_a_versioned_model_without_sql() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    std::fs::create_dir_all(project.join("analyses")).unwrap();
+    std::fs::write(
+        project.join("dbt_project.yml"),
+        "name: shop\nprofile: shop\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("models/schema.yml"),
+        r#"
+models:
+  - name: report
+    latest_version: 2
+    versions:
+      - v: 2
+"#,
+    )
+    .unwrap();
+    std::fs::write(project.join("analyses/report.sql"), "select 1 as id").unwrap();
+
+    let output = Command::new(binary_path())
+        .args(["list", "report", "--project-dir"])
+        .arg(project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "analysis\treport\n"
+    );
+}
