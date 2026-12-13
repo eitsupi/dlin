@@ -1378,3 +1378,67 @@ fn every_node_type_filter_offers_the_same_types() {
     }
     assert_eq!(filters, 3);
 }
+
+fn analysis_state() -> (tempfile::TempDir, McpState) {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    let manifest = r#"{
+  "metadata": {"adapter_type": "postgres"},
+  "nodes": {
+    "model.test.orders": {
+      "unique_id": "model.test.orders", "name": "orders",
+      "resource_type": "model", "depends_on": {"nodes": []},
+      "config": {"materialized": "table", "tags": []}
+    },
+    "analysis.test.orders": {
+      "unique_id": "analysis.test.orders", "name": "orders",
+      "resource_type": "analysis", "depends_on": {"nodes": ["model.test.orders"]},
+      "config": {"tags": []}
+    }
+  }, "sources": {}, "exposures": {}
+}"#;
+    std::fs::write(tmp.path().join("target/manifest.json"), manifest).unwrap();
+    let state = McpState::load(McpArgs {
+        project_dir: tmp.path().to_path_buf(),
+        manifest_path: None,
+        dialect: None,
+    })
+    .unwrap();
+    (tmp, state)
+}
+
+#[test]
+fn analyses_are_their_own_type_in_mcp_results() {
+    let (_tmp, state) = analysis_state();
+
+    let summary = body(&call_tool(&json!({"name": "get_project_summary"}), &state).unwrap());
+    assert_eq!(summary["node_counts"]["model"], 1);
+    assert_eq!(summary["node_counts"]["analysis"], 1);
+
+    let listed = list_nodes(&json!({"node_types": ["analysis"]}), &state).unwrap();
+    assert_eq!(listed["nodes"].as_array().unwrap().len(), 1);
+
+    let found = find_nodes(&json!({"names": ["analysis.test.orders"]}), &state).unwrap();
+    assert_eq!(found["count"], 1);
+    let found = find_nodes(&json!({"names": ["orders"]}), &state).unwrap();
+    assert_eq!(found["count"], 1);
+    assert_eq!(found["nodes"][0]["unique_id"], "model.test.orders");
+    let found = find_nodes(
+        &json!({"names": ["orders"], "node_types": ["analysis"]}),
+        &state,
+    )
+    .unwrap();
+    assert_eq!(found["count"], 0);
+    assert_eq!(found["not_found"], json!(["orders"]));
+
+    let impact = get_impact(
+        &json!({"model": "orders", "node_types": ["analysis"]}),
+        &state,
+    )
+    .unwrap();
+    assert_eq!(impact["overall_severity"], "low");
+    assert_eq!(impact["affected_models"], json!(null));
+    assert_eq!(impact["affected_tests"], json!(null));
+    assert_eq!(impact["affected_exposures"], json!(null));
+    assert_eq!(impact["page"]["total"], 1);
+}
