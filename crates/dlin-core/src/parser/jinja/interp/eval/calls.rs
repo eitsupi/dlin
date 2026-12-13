@@ -35,7 +35,7 @@ impl<'a> Interp<'a> {
                     callee: Some(name.to_string()),
                     at: self.site(span),
                 });
-                return self.opaque_call(st, call, &causes);
+                return self.opaque_call(st, call, caller.as_ref(), &causes);
             }
             ExprKind::GetAttr { expr, name } => {
                 let receiver = self.eval_attribute_receiver(st, expr)?;
@@ -68,10 +68,7 @@ impl<'a> Interp<'a> {
                             && may_be_callable(causes)
                         {
                             self.record_used(st, causes);
-                            st.clobber_reachable(
-                                args.iter().chain(kwargs.iter().map(|(_, v)| v)),
-                                causes,
-                            );
+                            self.unknown_call_effects(st, &args, &kwargs, caller.as_ref(), causes);
                             return Ok(AValue::Unknown(causes.clone()));
                         }
                         if self.proof.is_some() {
@@ -100,12 +97,32 @@ impl<'a> Interp<'a> {
         &mut self,
         st: &mut State,
         call: &Call,
+        caller: Option<&AValue>,
         causes: &Causes,
     ) -> Ev<AValue> {
         let (args, kwargs) = self.eval_args(st, &call.args, call.span)?;
         self.record_used(st, causes);
-        st.clobber_reachable(args.iter().chain(kwargs.iter().map(|(_, v)| v)), causes);
+        self.unknown_call_effects(st, &args, &kwargs, caller, causes);
         Ok(AValue::Unknown(causes.clone()))
+    }
+
+    /// What a call the analysis does not follow may do: change any
+    /// container its arguments or `caller` reach, and call `config()`.
+    pub(super) fn unknown_call_effects(
+        &self,
+        st: &mut State,
+        args: &[AValue],
+        kwargs: &[(Arc<str>, AValue)],
+        caller: Option<&AValue>,
+        causes: &Causes,
+    ) {
+        st.clobber_reachable(
+            args.iter()
+                .chain(kwargs.iter().map(|(_, v)| v))
+                .chain(caller),
+            causes,
+        );
+        self.may_set_enabled(st, causes);
     }
 
     #[allow(clippy::type_complexity)]
@@ -117,18 +134,41 @@ impl<'a> Interp<'a> {
     ) -> Ev<(Vec<AValue>, Vec<(Arc<str>, AValue)>)> {
         let mut positional = Vec::new();
         let mut keyword = Vec::new();
+        // Positional arguments of unknown number: the parameters from there
+        // on may take any of them.
+        let mut unknown_count: Option<Causes> = None;
         for arg in args {
             if self.proof.is_some() && matches!(arg, Arg::PosSplat(_) | Arg::KwSplat(_)) {
                 return Err(Signal::ProofRejected);
             }
             match arg {
-                Arg::Pos(e) => positional.push(self.eval(st, e)?),
+                Arg::Pos(e) => {
+                    let value = self.eval(st, e)?;
+                    positional.push(match &unknown_count {
+                        Some(causes) => AValue::Unknown(causes.clone()),
+                        None => value,
+                    });
+                }
                 Arg::Kw(name, e) => keyword.push((name.clone(), self.eval(st, e)?)),
                 Arg::PosSplat(e) => {
                     let value = self.eval(st, e)?;
                     match self.items(st, &value, span) {
-                        Ok(items) => positional.extend(items),
-                        Err(causes) => positional.push(AValue::Unknown(causes)),
+                        Ok(items) => match &unknown_count {
+                            Some(causes) => positional
+                                .extend(items.iter().map(|_| AValue::Unknown(causes.clone()))),
+                            None => positional.extend(items),
+                        },
+                        Err(causes) => {
+                            positional.push(AValue::Unknown(causes.clone()));
+                            let causes = match unknown_count.take() {
+                                Some(existing) => existing.union(&causes),
+                                None => causes,
+                            };
+                            // As an unknown `**kwargs`, it may supply any
+                            // parameter not given positionally before it.
+                            keyword.push((Arc::from("**"), AValue::Unknown(causes.clone())));
+                            unknown_count = Some(causes);
+                        }
                     }
                 }
                 Arg::KwSplat(e) => {
@@ -222,7 +262,7 @@ impl<'a> Interp<'a> {
             if let Some(construct) = unsupported {
                 let causes = self.unsupported(construct, span);
                 self.record_used(st, &causes);
-                st.clobber_reachable(args.iter().chain(kwargs.iter().map(|(_, v)| v)), &causes);
+                self.unknown_call_effects(st, &args, &kwargs, caller.as_ref(), &causes);
                 return Ok(AValue::Unknown(causes));
             }
         }
@@ -257,7 +297,7 @@ impl<'a> Interp<'a> {
                     }))
                 };
                 self.record_used(st, &causes);
-                st.clobber_reachable(args.iter().chain(kwargs.iter().map(|(_, v)| v)), &causes);
+                self.unknown_call_effects(st, &args, &kwargs, caller.as_ref(), &causes);
                 Ok(AValue::Unknown(causes))
             }
             AValue::Context(object) => {
@@ -271,7 +311,7 @@ impl<'a> Interp<'a> {
                         at: self.site(span),
                     });
                     self.record_used(st, &causes);
-                    st.clobber_reachable(args.iter().chain(kwargs.iter().map(|(_, v)| v)), &causes);
+                    self.unknown_call_effects(st, &args, &kwargs, caller.as_ref(), &causes);
                     return Ok(AValue::Unknown(causes));
                 }
                 Ok(AValue::Unknown(self.context_causes(&object, span)))
@@ -302,7 +342,7 @@ impl<'a> Interp<'a> {
                 at: self.site(span),
             });
             self.record_used(st, &causes);
-            st.clobber_reachable(args.iter().chain(kwargs.iter().map(|(_, v)| v)), &causes);
+            self.unknown_call_effects(st, &args, &kwargs, caller.as_ref(), &causes);
             return Ok(AValue::Unknown(causes));
         }
         let entering = self.root_call.is_none();

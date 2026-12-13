@@ -9,7 +9,8 @@ use super::*;
 fn run(sql: &str, base: bool, vars: &[(&str, serde_json::Value)]) -> DependencyExtraction {
     let macros = [
         r#"{% macro disable() %}{{ config(enabled=false) }}{% endmacro %}
-{% macro flag(name) %}{{ return(var(name, false) and true) }}{% endmacro %}"#,
+{% macro flag(name) %}{{ return(var(name, false) and true) }}{% endmacro %}
+{% macro ref_b() %}{{ ref('b') }}{% endmacro %}"#,
     ];
     let files: Vec<(PathBuf, String)> = macros
         .iter()
@@ -21,6 +22,23 @@ fn run(sql: &str, base: bool, vars: &[(&str, serde_json::Value)]) -> DependencyE
         .map(|(name, value)| (name.to_string(), value.clone()))
         .collect();
     extract_model_dependencies(sql, &library, &vars, Some(ConfigBool::Known(base)))
+}
+
+fn run_vars(sql: &str, base: bool, vars: &[(&str, serde_json::Value)]) -> SqlEnabled {
+    run(sql, base, vars).enabled.expect("evaluated")
+}
+
+/// The refs a test calls on every path, as `extract_dependencies` finds them.
+fn unconditional(sql: &str) -> Vec<String> {
+    let library = MacroLibrary::new(&[(
+        PathBuf::from("macros/m.sql"),
+        r#"{% macro ref_b() %}{{ ref('b') }}{% endmacro %}"#.to_string(),
+    )]);
+    extract_dependencies(sql, &library, &HashMap::new())
+        .unconditional_refs
+        .into_iter()
+        .map(|call| call.name)
+        .collect()
 }
 
 fn enabled(sql: &str) -> SqlEnabled {
@@ -272,5 +290,203 @@ fn a_template_that_cannot_be_parsed_is_unknown() {
     assert_eq!(
         unknown_codes(enabled("{{ config(enabled=false) ")),
         ["jinja_render_failed"]
+    );
+}
+
+#[test]
+fn a_loop_of_unknown_length_may_set_enabled() {
+    // The loop may run, so the model may be enabled.
+    let e = run(
+        &format!(
+            "{{% for item in var('items') %}}{{{{ config(enabled=true) }}}}{{% endfor %}}{REF}"
+        ),
+        false,
+        &[],
+    );
+    assert_eq!(unknown_codes(e.enabled.unwrap()), ["unresolved_var"]);
+    assert_eq!(e.refs.len(), 1);
+    assert_eq!(
+        unknown_codes(enabled(
+            "{% for item in var('items') %}{{ config(enabled='false') }}{% endfor %}"
+        )),
+        ["unresolved_var"]
+    );
+}
+
+#[test]
+fn a_loop_filter_that_stops_stops_only_the_items_it_runs_for() {
+    // No item may be iterated, so the filter may never run.
+    let e = run(
+        &format!("{{% for x in var('items') if config(enabled=false) %}}x{{% endfor %}}{REF}"),
+        true,
+        &[],
+    );
+    assert_eq!(unknown_codes(e.enabled.unwrap()), ["unresolved_var"]);
+    assert_eq!(e.refs.len(), 1);
+    // The filter surely runs for the first item.
+    assert_eq!(
+        enabled("{% for x in [1, 2] if config(enabled=false) %}{% endfor %}"),
+        SqlEnabled::Disabled
+    );
+    // The body breaks before the filter runs for the second item.
+    let e = run(
+        &format!(
+            "{{% for x in [1, 2] if x == 1 or config(enabled=false) %}}{{% break %}}{{% endfor %}}{REF}"
+        ),
+        true,
+        &[],
+    );
+    assert_ne!(e.enabled, Some(SqlEnabled::Disabled));
+    assert_eq!(e.refs.len(), 1);
+}
+
+#[test]
+fn a_call_that_is_not_followed_may_set_enabled() {
+    // The package macro may call `config(enabled=true)`.
+    let e = run(&format!("{{{{ pkg.enable_model() }}}}{REF}"), false, &[]);
+    assert_eq!(
+        unknown_codes(e.enabled.unwrap()),
+        ["unsupported_macro_namespace"]
+    );
+    assert_eq!(e.refs.len(), 1);
+    // It is taken not to disable the model, though it may.
+    assert_eq!(
+        enabled("{{ pkg.m() }}{{ config(enabled=true) }} select 1"),
+        SqlEnabled::Enabled
+    );
+    assert_eq!(enabled("{{ m() }} select 1"), SqlEnabled::Enabled);
+    assert_eq!(
+        unknown_codes(enabled_from("{{ m() }} select 1", false)),
+        ["unresolved_call"]
+    );
+    // A later false disables the model whatever it did.
+    assert_eq!(
+        enabled("{{ pkg.m() }}{{ config(enabled=false) }}"),
+        SqlEnabled::Disabled
+    );
+    assert_eq!(
+        unknown_codes(enabled_from("{{ adapter.dispatch('m')() }}", false)),
+        ["unsupported_dispatch"]
+    );
+    // Recursion beyond the depth limit is not followed either.
+    assert_eq!(
+        unknown_codes(enabled_from(
+            "{% macro r() %}{{ r() }}{% endmacro %}{{ r() }}",
+            false
+        )),
+        ["analysis_limit_reached"]
+    );
+}
+
+#[test]
+fn a_call_that_is_not_followed_may_change_what_its_caller_sees() {
+    // `wrap` may call the body, which sets the flag.
+    let e = enabled(
+        "{% set ns = namespace(on=false) %}\
+         {% call pkg.wrap() %}{% set ns.on = true %}{% endcall %}\
+         {{ config(enabled=ns.on) }}",
+    );
+    assert_ne!(e, SqlEnabled::Disabled);
+}
+
+#[test]
+fn a_var_rendered_in_the_model_context_sets_enabled() {
+    let x = |text: &str| [("x", serde_json::Value::from(text))];
+    assert_eq!(
+        run_vars(
+            "{{ var('x') }} select 1",
+            false,
+            &x("{{ config(enabled=true) }}")
+        ),
+        SqlEnabled::Enabled
+    );
+    assert_eq!(
+        run_vars(
+            "{{ var('x') }} select 1",
+            true,
+            &x("{{ config(enabled=false) }}")
+        ),
+        SqlEnabled::Disabled
+    );
+    // A rendering that cannot be followed may call `config()`.
+    assert_eq!(
+        unknown_codes(run_vars(
+            "{{ var('x') }} select 1",
+            false,
+            &x("{{ config(enabled=true) ")
+        )),
+        ["jinja_render_failed"]
+    );
+}
+
+#[test]
+fn positional_arguments_of_unknown_number_reach_later_parameters() {
+    // `args` may be [0, true].
+    assert_eq!(
+        unknown_codes(enabled(
+            "{% macro m(x, on=false) %}{{ config(enabled=on) }}{% endmacro %}\
+             {{ m(*var('args')) }}"
+        )),
+        ["unresolved_var"]
+    );
+}
+
+#[test]
+fn env_var_defaults_do_not_disable_a_model() {
+    // Another environment may set the variable.
+    let e = run(
+        &format!("{{{{ config(enabled=env_var('ON', 'false') == 'true') }}}}{REF}"),
+        true,
+        &[],
+    );
+    assert_eq!(unknown_codes(e.enabled.unwrap()), ["runtime_value_unknown"]);
+    // The dependencies after the stop under the default are kept.
+    assert_eq!(e.refs.len(), 1);
+    assert_eq!(
+        unknown_codes(enabled_from(
+            "{% if env_var('ON', '0') == '1' %}{{ config(enabled=true) }}{% endif %}",
+            false
+        )),
+        ["runtime_value_unknown"]
+    );
+    // A value that does not depend on the variable is still known.
+    assert_eq!(
+        enabled("{{ config(schema=env_var('S', 'x'), enabled=false) }}"),
+        SqlEnabled::Disabled
+    );
+    // The dependencies still take the default.
+    let e = run("select * from {{ ref(env_var('M', 'a')) }}", true, &[]);
+    assert_eq!(e.enabled, Some(SqlEnabled::Enabled));
+    assert_eq!(e.refs.len(), 1);
+    // So does a value in YAML, which must hold in every environment.
+    assert!(
+        evaluate_yaml_value(
+            "{{ env_var('ON', 'false') }}",
+            &MacroLibrary::default(),
+            &HashMap::new()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_ref_on_every_path_is_unconditional() {
+    assert_eq!(
+        unconditional(
+            "{% if target.name == 'prod' %}select * from {{ ref('b') }} where id is null\
+             {% else %}select * from {{ ref('b') }} where id < 0{% endif %}"
+        ),
+        ["b"]
+    );
+    assert_eq!(unconditional("select * from {{ ref_b() }}"), ["b"]);
+    assert!(
+        unconditional("{% if target.name == 'prod' %}select * from {{ ref('b') }}{% endif %}")
+            .is_empty()
+    );
+    assert!(unconditional("{% for x in var('xs') %}{{ ref('b') }}{% endfor %}").is_empty());
+    // Another environment may take the other path.
+    assert!(
+        unconditional("{% if env_var('X', 'a') == 'a' %}select * from {{ ref('b') }}{% endif %}")
+            .is_empty()
     );
 }

@@ -7,7 +7,7 @@
 //! only when such a value selects a dependency. It is not a reimplementation
 //! of dbt.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexSet;
@@ -18,8 +18,8 @@ use super::known;
 use super::library::MacroLibrary;
 use super::value::{
     AValue, AcceptedCall, Builtin, Causes, Closure, ConfigBool, ContextObject, Heap, HeapId,
-    HeapObj, MacroRef, Output, PathEnabled, Reason, Scope, Split, State, merge_states,
-    merge_states_split, merge_value,
+    HeapObj, MacroRef, Output, PathEnabled, Reason, Scope, Split, State, accepted_on_both,
+    merge_states, merge_states_split, merge_value,
 };
 use crate::graph::dependency::{
     AnalysisLimit, DependencyFunction, DependencyReason, ExtractionSite, RuntimeValueSource,
@@ -90,7 +90,8 @@ pub(crate) struct Recorder {
     pub(crate) refs: IndexSet<RefCall>,
     /// Where each of `refs` was first called, by index.
     pub(crate) ref_sites: Vec<ExtractionSite>,
-    /// The `refs` called on every path of the first rendering.
+    /// The `refs` called where the path of the first rendering has no
+    /// condition, so that every path that continues calls them.
     pub(crate) unconditional_refs: IndexSet<RefCall>,
     /// In the order first called.
     pub(crate) sources: IndexSet<SourceCall>,
@@ -122,6 +123,14 @@ impl Recorder {
     fn add_causes(&mut self, causes: &Causes) {
         self.reasons.extend(causes.iter().cloned());
     }
+}
+
+/// The paths that reach the end of a template.
+pub(crate) struct TemplateEnd {
+    /// Their `enabled` config.
+    pub(crate) enabled: PathEnabled,
+    /// The calls accepted on every one of them.
+    pub(crate) accepted: Arc<HashSet<AcceptedCall>>,
 }
 
 /// The exits of a block of statements.
@@ -238,6 +247,19 @@ pub(crate) struct Interp<'a> {
     /// The model's `enabled` before its SQL is rendered, when the `enabled`
     /// of its `config()` calls is evaluated.
     pub(crate) enabled_base: Option<ConfigBool>,
+    /// Whether `env_var()` takes its default. Otherwise a variable is
+    /// unknown even with a default, for judging what holds in every
+    /// environment.
+    pub(crate) env_defaults: bool,
+    /// Whether `env_var()` took a default, so that the rendering may
+    /// differ in another environment.
+    pub(crate) env_default_used: bool,
+    /// Whether a `config()` call whose `enabled` is false continues
+    /// rendering, for finding the dependencies after it.
+    pub(crate) ignore_stops: bool,
+    /// Whether the code evaluated may not run even where the path has no
+    /// condition, as the loop filter for a later item.
+    maybe_skipped: bool,
 }
 
 impl<'a> Interp<'a> {
@@ -268,6 +290,10 @@ impl<'a> Interp<'a> {
             rec: Recorder::default(),
             record_config: true,
             enabled_base: None,
+            env_defaults: true,
+            env_default_used: false,
+            ignore_stops: false,
+            maybe_skipped: false,
         }
     }
 
@@ -381,6 +407,18 @@ impl<'a> Interp<'a> {
     fn record_used(&mut self, st: &State, causes: &Causes) {
         self.rec.add_causes(causes);
         self.rec.add_causes(&st.path);
+    }
+
+    /// Code the analysis did not follow may have called `config()`. A
+    /// model is not left out for a value such code may have changed: a
+    /// false `enabled` becomes unknown. Assuming that it does not disable
+    /// the model keeps the `enabled` of most models known, since such code
+    /// is common (macros of packages not installed, adapter dispatch) and
+    /// rarely calls `config()`. Only a model's `enabled` is evaluated.
+    fn may_set_enabled(&self, st: &mut State, causes: &Causes) {
+        if self.enabled_base.is_some() {
+            st.enabled.may_enable(causes);
+        }
     }
 
     fn tick(&mut self, span: Option<Span>) -> Ev<()> {

@@ -16,7 +16,7 @@ pub(super) struct VarFrame {
 impl Interp<'_> {
     pub(super) fn render_var_template(
         &mut self,
-        caller: &State,
+        caller: &mut State,
         name: String,
         text: &str,
         configured: bool,
@@ -56,7 +56,7 @@ impl Interp<'_> {
         result
     }
 
-    fn eval_var_template(&mut self, caller: &State, text: &str, recursive: bool) -> Ev<AValue> {
+    fn eval_var_template(&mut self, caller: &mut State, text: &str, recursive: bool) -> Ev<AValue> {
         let span = self.current.expect("var template has a current span");
         let reason = if recursive {
             DependencyReason::CyclicVarTemplate {
@@ -93,6 +93,9 @@ impl Interp<'_> {
                             at: self.site(self.current.unwrap_or(span)),
                         }
                     } else if let Some(state) = flow.normal {
+                        // The rendering runs in the model's context, so
+                        // its `config()` calls apply to the model.
+                        caller.enabled = state.enabled;
                         return Ok(match state.out {
                             Output::Known(text) => AValue::Known(Value::from(text)),
                             output => output.into_value(),
@@ -117,6 +120,8 @@ impl Interp<'_> {
         };
         let causes = Causes::one(reason);
         self.record_used(caller, &causes);
+        // The rendering not followed may call `config()`.
+        self.may_set_enabled(caller, &causes);
         Ok(AValue::Unknown(causes))
     }
 }

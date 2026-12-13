@@ -6,8 +6,9 @@ impl<'a> Interp<'a> {
     // ----- statements -----------------------------------------------------
 
     /// Run the template body. Returns the `enabled` config of the paths
-    /// that reach its end, or `None` when every path stopped.
-    pub(crate) fn run_template(&mut self, body: &'a [Stmt]) -> Ev<Option<PathEnabled>> {
+    /// that reach its end and the calls accepted on every one of them, or
+    /// `None` when every path stopped.
+    pub(crate) fn run_template(&mut self, body: &'a [Stmt]) -> Ev<Option<TemplateEnd>> {
         self.template = Some(body);
         let mut state = State::new(
             vec![Scope::new()],
@@ -28,14 +29,18 @@ impl<'a> Interp<'a> {
             ]
             .into_iter()
             .flatten()
-            .map(|state| (state.path, state.enabled))
-            .reduce(|(a_path, a), (b_path, b)| {
+            .map(|state| (state.path, state.enabled, state.accepted))
+            .reduce(|(a_path, a, a_accepted), (b_path, b, b_accepted)| {
                 let causes = a_path.union(&b_path);
-                (causes.clone(), a.merge(&b, &causes))
+                let accepted = accepted_on_both(&a_accepted, &b_accepted);
+                (causes.clone(), a.merge(&b, &causes), accepted)
             })
-            .map(|(_, enabled)| enabled)),
+            .map(|(_, enabled, accepted)| TemplateEnd { enabled, accepted })),
             Err(Signal::Abort) => Ok(None),
-            Err(Signal::Return(_)) => Ok(Some(initial)),
+            Err(Signal::Return(_)) => Ok(Some(TemplateEnd {
+                enabled: initial,
+                accepted: Arc::default(),
+            })),
             Err(signal @ (Signal::Budget | Signal::ProofRejected)) => Err(signal),
         }
     }
@@ -230,6 +235,8 @@ impl<'a> Interp<'a> {
             } => {
                 let causes = self.unsupported(*construct, *span);
                 self.record_used(st, &causes);
+                // The construct renders code that is not followed.
+                self.may_set_enabled(st, &causes);
                 let mut found = StaticCalls::default();
                 for expr in exprs {
                     found.scan_expr(expr);
@@ -410,9 +417,18 @@ impl<'a> Interp<'a> {
             let mut probe = st.clone();
             probe.scopes.push(Scope::new());
             self.assign(&mut probe, target, item.clone())?;
-            let value = self.eval(&mut probe, filter)?;
+            let maybe_skipped = std::mem::replace(&mut self.maybe_skipped, !passing.is_empty());
+            let value = self.eval(&mut probe, filter);
+            self.maybe_skipped = maybe_skipped;
+            let value = match value {
+                // The filter stops rendering for this item. It surely runs
+                // while no item before it may have passed; after one has,
+                // the body may break or return before it.
+                Err(Signal::Abort) if !passing.is_empty() => None,
+                result => Some(result?),
+            };
             probe.scopes.pop();
-            if !probe.same(&st) {
+            let Some(value) = value.filter(|_| probe.same(&st)) else {
                 // A filter that changes state interleaves with the body in
                 // ways the interpreter does not follow.
                 let causes = self.unsupported("loop filter with side effects", filter.span);
@@ -426,7 +442,7 @@ impl<'a> Interp<'a> {
                     else_body,
                     filter.span,
                 );
-            }
+            };
             // The filter runs for an item only after the body ran for the
             // items before it that passed, which may break or return. It
             // surely runs while no item before it may have passed.
@@ -515,7 +531,15 @@ impl<'a> Interp<'a> {
                 // Whether an item passes is as unknown as the items; the body
                 // runs on the path of both.
                 let before_filter = state.clone();
-                let value = self.eval(&mut state, filter)?;
+                let value = match self.eval(&mut state, filter) {
+                    // The filter stops rendering for the items it runs for,
+                    // so no further iteration continues.
+                    Err(Signal::Abort) => {
+                        stable = true;
+                        break;
+                    }
+                    result => result?,
+                };
                 let truth = if state.same(&before_filter) {
                     self.truth(&state, &value, filter.span)
                 } else {
@@ -566,6 +590,14 @@ impl<'a> Interp<'a> {
                 at: self.site(span),
             });
             self.record_used(&acc, &reason);
+            // The iterations not followed may call `config()`.
+            self.may_set_enabled(&mut acc, &reason);
+            if let Some(state) = &mut exits.brk {
+                self.may_set_enabled(state, &reason);
+            }
+            if let Some((state, _)) = &mut exits.ret {
+                self.may_set_enabled(state, &reason);
+            }
         }
         // No item may pass even when the filter ran and changed state.
         // Do not restore the original contents in the `else` path.

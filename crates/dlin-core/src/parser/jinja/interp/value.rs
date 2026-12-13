@@ -406,6 +406,17 @@ impl Default for PathEnabled {
 }
 
 impl PathEnabled {
+    /// The path may have set the value to true, for `causes`. Whether it
+    /// may have set false or stopped is not tracked, so that a model is
+    /// kept rather than its `enabled` left unknown.
+    pub(crate) fn may_enable(&mut self, causes: &Causes) {
+        self.value = match &self.value {
+            ConfigBool::Known(true) => return,
+            ConfigBool::Known(false) => ConfigBool::Unknown(causes.clone()),
+            ConfigBool::Unknown(existing) => ConfigBool::Unknown(existing.union(causes)),
+        };
+    }
+
     pub(crate) fn merge(&self, other: &Self, causes: &Causes) -> Self {
         if self == other {
             return self.clone();
@@ -421,6 +432,9 @@ impl PathEnabled {
         }
     }
 }
+
+/// The most macros whose closures an unknown call is taken to change.
+const MAX_CLOBBERED_MACROS: usize = 64;
 
 /// The most calls a path state tracks as accepted.
 const MAX_ACCEPTED_CALLS: usize = 256;
@@ -495,6 +509,7 @@ impl State {
 
     pub(crate) fn same(&self, other: &State) -> bool {
         self.path == other.path
+            && self.enabled == other.enabled
             && self.out.same(&other.out)
             && self.scopes.len() == other.scopes.len()
             && self.scopes.iter().zip(&other.scopes).all(|(a, b)| {
@@ -513,19 +528,46 @@ impl State {
     }
 
     /// Make every container reachable from `values` unknown, because an
-    /// unknown call may have changed it.
+    /// unknown call may have changed it. A macro among them, such as the
+    /// `caller` of a call block, may be called and change what it sees.
     pub(crate) fn clobber_reachable<'a>(
         &mut self,
         values: impl IntoIterator<Item = &'a AValue>,
         causes: &Causes,
     ) {
-        let mut pending: Vec<HeapId> = values
-            .into_iter()
-            .filter_map(|value| match value {
-                AValue::Heap(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
+        let mut pending: Vec<HeapId> = Vec::new();
+        let mut macros: Vec<MacroRef> = Vec::new();
+        let push =
+            |value: &AValue, pending: &mut Vec<HeapId>, macros: &mut Vec<MacroRef>| match value {
+                AValue::Heap(id) => pending.push(*id),
+                AValue::Macro(target) => macros.push(target.clone()),
+                _ => {}
+            };
+        for value in values {
+            push(value, &mut pending, &mut macros);
+        }
+        let mut seen_macros = 0;
+        while let Some(target) = macros.get(seen_macros).cloned() {
+            seen_macros += 1;
+            if seen_macros > MAX_CLOBBERED_MACROS {
+                break;
+            }
+            match &target.closure {
+                Closure::Project => {}
+                Closure::TemplateRoot => {
+                    for name in &target.def.names {
+                        if let Some(value) = self.scopes.first().and_then(|scope| scope.get(name)) {
+                            push(value, &mut pending, &mut macros);
+                        }
+                    }
+                }
+                Closure::Captured(scope) => {
+                    for value in scope.values() {
+                        push(value, &mut pending, &mut macros);
+                    }
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
@@ -652,7 +694,7 @@ fn merge_heap_obj(a: &HeapObj, b: &HeapObj, causes: &Causes) -> HeapObj {
 
 /// The calls in both sets. Shares the smaller set when it is the result,
 /// as when only one path accepted more calls.
-fn accepted_on_both(
+pub(crate) fn accepted_on_both(
     a: &Arc<HashSet<AcceptedCall>>,
     b: &Arc<HashSet<AcceptedCall>>,
 ) -> Arc<HashSet<AcceptedCall>> {

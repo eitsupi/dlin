@@ -113,16 +113,97 @@ fn extract(
             return extraction;
         }
     };
-    let mut interp = Interp::new(library, sql, vars);
-    interp.sql_model = sql_model;
-    interp.enabled_base = enabled_base;
-    let mut ends: Option<Result<Option<value::PathEnabled>, Causes>> = None;
+    let render = |env_defaults: bool, ignore_stops: bool, passes: &[bool]| {
+        let mut interp = Interp::new(library, sql, vars);
+        interp.sql_model = sql_model;
+        interp.enabled_base = enabled_base.clone();
+        interp.env_defaults = env_defaults;
+        interp.ignore_stops = ignore_stops;
+        let ends = render_passes(&mut interp, &template.body, passes);
+        (interp, ends)
+    };
     // dbt renders `is_incremental()` as false while parsing; both branches
     // are followed so that incremental-only dependencies are kept.
-    for incremental in [false, true] {
+    let (mut interp, ends) = render(true, false, &[false, true]);
+    let stopped_with_defaults = interp.rec.enabled_stops.is_some();
+    // `env_var()` took a default, which another environment may not use:
+    // whether the model is disabled, and which refs every path calls, are
+    // judged again without the defaults. The dependencies stay those of
+    // the defaults.
+    let (ends, stops, direct) = if interp.env_default_used {
+        let (mut judge, ends) = render(false, false, &[false]);
+        let stops = judge.rec.enabled_stops.take();
+        (ends, stops, judge.rec.unconditional_refs)
+    } else {
+        let stops = interp.rec.enabled_stops.take();
+        (
+            ends,
+            stops,
+            std::mem::take(&mut interp.rec.unconditional_refs),
+        )
+    };
+    let enabled = enabled_base.is_some().then(|| {
+        let ends = ends.as_ref().map(|end| match end {
+            Ok(end) => Ok(end.as_ref().map(|end| end.enabled.clone())),
+            Err(causes) => Err(causes.clone()),
+        });
+        sql_enabled(ends, stops)
+    });
+    if interp.env_default_used
+        && stopped_with_defaults
+        && !matches!(enabled, Some(SqlEnabled::Disabled))
+    {
+        // A default stopped rendering where another environment may not:
+        // keep the dependencies after the stop.
+        interp = render(true, true, &[false, true]).0;
+    }
+    let accepted = match &ends {
+        Some(Ok(Some(end))) => Some(end.accepted.clone()),
+        _ => None,
+    };
+    let mut rec = interp.rec;
+    // The refs called where the path had no condition, or accepted on
+    // every path that reaches the end of the first rendering.
+    let unconditional_refs = rec
+        .refs
+        .iter()
+        .filter(|call| {
+            direct.contains(*call)
+                || accepted.as_ref().is_some_and(|accepted| {
+                    accepted.contains(&value::AcceptedCall::Ref((*call).clone()))
+                })
+        })
+        .cloned()
+        .collect();
+    if rec.materialized_unknown {
+        rec.config.materialized = None;
+    }
+    DependencyExtraction {
+        refs: rec.refs.into_iter().collect(),
+        ref_sites: rec.ref_sites,
+        unconditional_refs,
+        sources: rec.sources.into_iter().collect(),
+        source_sites: rec.source_sites,
+        config: rec.config,
+        reasons: rec.reasons.into_iter().collect(),
+        enabled,
+        decisions: rec.decisions.into_iter().collect(),
+    }
+}
+
+/// Render a template once for each value of `is_incremental()` in
+/// `passes`, recording `config()` only on the first. Returns the end of the
+/// first rendering, or why the work budget stopped it.
+fn render_passes<'a>(
+    interp: &mut Interp<'a>,
+    body: &'a [ir::Stmt],
+    passes: &[bool],
+) -> Option<Result<Option<eval::TemplateEnd>, Causes>> {
+    let mut ends = None;
+    for (index, &incremental) in passes.iter().enumerate() {
         interp.incremental = incremental;
-        interp.record_config = !incremental;
-        match interp.run_template(&template.body) {
+        interp.record_config = index == 0;
+        match interp.run_template(body) {
             Err(Signal::Budget) => {
                 let at = interp.budget_site.take().unwrap_or_else(|| {
                     interp
@@ -138,29 +219,11 @@ fn extract(
                 ends.get_or_insert(Err(Causes::one(reason)));
                 break;
             }
-            Ok(survivors) if !incremental => ends = Some(Ok(survivors)),
+            Ok(survivors) if index == 0 => ends = Some(Ok(survivors)),
             _ => {}
         }
     }
-    let enabled = interp
-        .enabled_base
-        .is_some()
-        .then(|| sql_enabled(ends, interp.rec.enabled_stops.take()));
-    let mut rec = interp.rec;
-    if rec.materialized_unknown {
-        rec.config.materialized = None;
-    }
-    DependencyExtraction {
-        refs: rec.refs.into_iter().collect(),
-        ref_sites: rec.ref_sites,
-        unconditional_refs: rec.unconditional_refs.into_iter().collect(),
-        sources: rec.sources.into_iter().collect(),
-        source_sites: rec.source_sites,
-        config: rec.config,
-        reasons: rec.reasons.into_iter().collect(),
-        enabled,
-        decisions: rec.decisions.into_iter().collect(),
-    }
+    ends
 }
 
 /// Whether a model is enabled, from the `enabled` of the paths that reach
@@ -197,7 +260,8 @@ fn sql_enabled(
 /// Evaluate a value written in YAML, as dbt renders a config value: a
 /// string that is a single `{{ expression }}` keeps the type of the
 /// expression's value, and any other string with Jinja renders as a string.
-/// Returns why the value is unknown otherwise.
+/// Returns why the value is unknown otherwise. `env_var()` is unknown even
+/// with a default, since the value must hold in every environment.
 pub(crate) fn evaluate_yaml_value(
     text: &str,
     library: &MacroLibrary,
@@ -217,7 +281,10 @@ pub(crate) fn evaluate_yaml_value(
     let single = trimmed.starts_with("{{")
         && trimmed.ends_with("}}")
         && matches!(template.body.as_slice(), [ir::Stmt::Emit(_)]);
-    Interp::new(library, trimmed, vars)
+    let mut interp = Interp::new(library, trimmed, vars);
+    // The value must hold in every environment.
+    interp.env_defaults = false;
+    interp
         .evaluate_value(&template.body, single)
         .map_err(|causes| causes.unwrap_or_else(|| failed(None)))
 }

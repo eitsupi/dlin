@@ -270,7 +270,9 @@ impl<'a> Interp<'a> {
             Builtin::EnvVar => {
                 // The environment is never read, so the result does not depend
                 // on the machine: a default is taken like `var()`'s, and a
-                // variable without one stays unknown.
+                // variable without one stays unknown. What must hold in every
+                // environment, such as whether a model is disabled, is judged
+                // without the default.
                 let Some(name) = args.first() else {
                     return Ok(AValue::undefined());
                 };
@@ -281,9 +283,11 @@ impl<'a> Interp<'a> {
                 };
                 // dbt refuses secret variables outside profiles and packages,
                 // so their defaults do not stand for a value dbt would use.
-                if !name.starts_with(SECRET_ENV_PREFIX)
+                if self.env_defaults
+                    && !name.starts_with(SECRET_ENV_PREFIX)
                     && let Some(default) = args.get(1).or_else(|| kwarg("default"))
                 {
+                    self.env_default_used = true;
                     return Ok(default.clone());
                 }
                 Ok(AValue::Unknown(self.runtime(
@@ -460,6 +464,7 @@ impl<'a> Interp<'a> {
                 }) else {
                     let causes = self.unsupported(format!("arguments of dbt.{name}"), span);
                     self.record_used(st, &causes);
+                    self.may_set_enabled(st, &causes);
                     return Ok(AValue::Unknown(causes));
                 };
                 // Wrappers forward positional arguments. Normalize direct
@@ -484,6 +489,7 @@ impl<'a> Interp<'a> {
                                 at: self.site(span),
                             });
                             self.record_used(st, &causes);
+                            self.may_set_enabled(st, &causes);
                             Ok(AValue::Unknown(causes))
                         }
                     };
@@ -500,6 +506,7 @@ impl<'a> Interp<'a> {
                         at: self.site(span),
                     });
                     self.record_used(st, &causes);
+                    self.may_set_enabled(st, &causes);
                     return Ok(AValue::Unknown(causes));
                 }
                 // An audited implementation renders its arguments into a
@@ -609,7 +616,11 @@ impl<'a> Interp<'a> {
         if let Some(r) = &reference {
             // A call accepted before on this path may still sit under a
             // condition, so only the path tells that every path calls it.
-            if self.record_config && self.proof.is_none() && st.path.is_empty() {
+            if self.record_config
+                && self.proof.is_none()
+                && !self.maybe_skipped
+                && st.path.is_empty()
+            {
                 self.rec.unconditional_refs.insert(r.clone());
             }
             self.rec.add_ref(r.clone(), at.clone());
@@ -706,6 +717,7 @@ impl<'a> Interp<'a> {
             ),
         };
         match truth {
+            Truth::Known(false) if self.ignore_stops => {}
             Truth::Known(false) => {
                 if self.record_config {
                     self.rec.enabled_stops = Some(match self.rec.enabled_stops.take() {

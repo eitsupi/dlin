@@ -25,7 +25,9 @@ Data sources:
                   The enabled config of models is evaluated as dbt Fusion does, from
                   dbt_project.yml, YAML and config() in SQL; disabled models and
                   their tests are left out, and a model whose config depends on a
-                  run-time value is kept with an enablement field.
+                  run-time value (env_var() even with a default) is kept with an
+                  enablement field. A call dlin does not follow is taken not to
+                  disable a model, but may enable one.
                   Generic tests (not_null, unique, etc.) are inferred from YAML declarations
                   with dlin-specific IDs — use manifest mode for exact dependency resolution.
   manifest        Read a pre-compiled manifest.json, the dependency graph recorded by
