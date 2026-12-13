@@ -34,7 +34,8 @@ fn unconditional(sql: &str) -> Vec<String> {
         PathBuf::from("macros/m.sql"),
         r#"{% macro ref_b() %}{{ ref('b') }}{% endmacro %}"#.to_string(),
     )]);
-    extract_dependencies(sql, &library, &HashMap::new())
+    let vars = HashMap::from([("x".to_string(), serde_json::Value::from("{{ ref('b') }}"))]);
+    extract_dependencies(sql, &library, &vars)
         .unconditional_refs
         .into_iter()
         .map(|call| call.name)
@@ -454,6 +455,17 @@ fn env_var_defaults_do_not_disable_a_model() {
         enabled("{{ config(schema=env_var('S', 'x'), enabled=false) }}"),
         SqlEnabled::Disabled
     );
+    // Also when the default stops only the incremental rendering.
+    let e = run(
+        "{% if is_incremental() %}\
+         {{ config(enabled=env_var('ON', 'false') == 'true') }}\
+         select * from {{ ref('incremental_source') }}\
+         {% else %}select * from {{ ref('base_source') }}{% endif %}",
+        true,
+        &[],
+    );
+    assert_eq!(e.enabled, Some(SqlEnabled::Enabled));
+    assert_eq!(e.refs.len(), 2, "{:?}", e.refs);
     // The dependencies still take the default.
     let e = run("select * from {{ ref(env_var('M', 'a')) }}", true, &[]);
     assert_eq!(e.enabled, Some(SqlEnabled::Enabled));
@@ -479,6 +491,25 @@ fn a_ref_on_every_path_is_unconditional() {
         ["b"]
     );
     assert_eq!(unconditional("select * from {{ ref_b() }}"), ["b"]);
+    // Through a macro or a var template on every branch.
+    assert_eq!(
+        unconditional(
+            "{% if target.name == 'prod' %}select * from {{ ref_b() }}\
+             {% else %}select * from {{ ref_b() }}{% endif %}"
+        ),
+        ["b"]
+    );
+    assert_eq!(
+        unconditional(
+            "{% if target.name == 'prod' %}select * from {{ var('x') }}\
+             {% else %}select * from {{ var('x') }}{% endif %}"
+        ),
+        ["b"]
+    );
+    assert!(
+        unconditional("{% if target.name == 'prod' %}select * from {{ ref_b() }}{% endif %}")
+            .is_empty()
+    );
     assert!(
         unconditional("{% if target.name == 'prod' %}select * from {{ ref('b') }}{% endif %}")
             .is_empty()

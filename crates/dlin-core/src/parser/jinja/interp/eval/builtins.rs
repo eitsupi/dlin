@@ -614,14 +614,8 @@ impl<'a> Interp<'a> {
         }
         let at = self.site(span);
         if let Some(r) = &reference {
-            // A call accepted before on this path may still sit under a
-            // condition, so only the path tells that every path calls it.
-            if self.record_config
-                && self.proof.is_none()
-                && !self.maybe_skipped
-                && st.path.is_empty()
-            {
-                self.rec.unconditional_refs.insert(r.clone());
+            if self.proof.is_none() {
+                st.record_called(r);
             }
             self.rec.add_ref(r.clone(), at.clone());
         }
@@ -719,6 +713,7 @@ impl<'a> Interp<'a> {
         match truth {
             Truth::Known(false) if self.ignore_stops => {}
             Truth::Known(false) => {
+                self.stopped = true;
                 if self.record_config {
                     self.rec.enabled_stops = Some(match self.rec.enabled_stops.take() {
                         Some(stops) => stops.union(&st.path),

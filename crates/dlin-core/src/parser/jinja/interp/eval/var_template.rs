@@ -81,6 +81,7 @@ impl Interp<'_> {
                         caller.path.clone(),
                     );
                     frame.accepted = caller.accepted.clone();
+                    frame.called = caller.called.clone();
                     frame.enabled = caller.enabled.clone();
                     self.depth += 1;
                     self.var_template_tokens += token_count;
@@ -95,6 +96,7 @@ impl Interp<'_> {
                     } else if let Some(state) = flow.normal {
                         // The rendering runs in the model's context, so
                         // its `config()` calls apply to the model.
+                        caller.called = state.called;
                         caller.enabled = state.enabled;
                         return Ok(match state.out {
                             Output::Known(text) => AValue::Known(Value::from(text)),

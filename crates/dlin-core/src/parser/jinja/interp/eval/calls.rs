@@ -405,6 +405,7 @@ impl<'a> Interp<'a> {
         let mut frame = State::new(scopes, heap, Output::Known(String::new()), st.path.clone());
         // The macro runs after what its caller accepted.
         frame.accepted = st.accepted.clone();
+        frame.called = st.called.clone();
         frame.enabled = st.enabled.clone();
         let mut positional = args.into_iter();
         // An unknown `**kwargs` may supply any parameter that is not given
@@ -465,6 +466,11 @@ impl<'a> Interp<'a> {
             Some((state, value)) => {
                 st.heap = state.heap;
                 st.enabled = state.enabled;
+                // The refs of an implementation chosen under an assumption
+                // are not called whichever one runs.
+                if target.dispatch_assumptions.is_none() {
+                    st.called = state.called;
+                }
                 Ok(value)
             }
             None => Err(Signal::Abort),

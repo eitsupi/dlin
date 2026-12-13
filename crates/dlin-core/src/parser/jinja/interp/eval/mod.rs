@@ -90,9 +90,6 @@ pub(crate) struct Recorder {
     pub(crate) refs: IndexSet<RefCall>,
     /// Where each of `refs` was first called, by index.
     pub(crate) ref_sites: Vec<ExtractionSite>,
-    /// The `refs` called where the path of the first rendering has no
-    /// condition, so that every path that continues calls them.
-    pub(crate) unconditional_refs: IndexSet<RefCall>,
     /// In the order first called.
     pub(crate) sources: IndexSet<SourceCall>,
     /// Where each of `sources` was first called, by index.
@@ -129,8 +126,8 @@ impl Recorder {
 pub(crate) struct TemplateEnd {
     /// Their `enabled` config.
     pub(crate) enabled: PathEnabled,
-    /// The calls accepted on every one of them.
-    pub(crate) accepted: Arc<HashSet<AcceptedCall>>,
+    /// The refs called on every one of them.
+    pub(crate) called: Arc<HashSet<RefCall>>,
 }
 
 /// The exits of a block of statements.
@@ -257,9 +254,8 @@ pub(crate) struct Interp<'a> {
     /// Whether a `config()` call whose `enabled` is false continues
     /// rendering, for finding the dependencies after it.
     pub(crate) ignore_stops: bool,
-    /// Whether the code evaluated may not run even where the path has no
-    /// condition, as the loop filter for a later item.
-    maybe_skipped: bool,
+    /// Whether a `config()` call stopped rendering on any pass.
+    pub(crate) stopped: bool,
 }
 
 impl<'a> Interp<'a> {
@@ -293,7 +289,7 @@ impl<'a> Interp<'a> {
             env_defaults: true,
             env_default_used: false,
             ignore_stops: false,
-            maybe_skipped: false,
+            stopped: false,
         }
     }
 

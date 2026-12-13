@@ -125,22 +125,15 @@ fn extract(
     // dbt renders `is_incremental()` as false while parsing; both branches
     // are followed so that incremental-only dependencies are kept.
     let (mut interp, ends) = render(true, false, &[false, true]);
-    let stopped_with_defaults = interp.rec.enabled_stops.is_some();
     // `env_var()` took a default, which another environment may not use:
     // whether the model is disabled, and which refs every path calls, are
     // judged again without the defaults. The dependencies stay those of
     // the defaults.
-    let (ends, stops, direct) = if interp.env_default_used {
+    let (ends, stops) = if interp.env_default_used {
         let (mut judge, ends) = render(false, false, &[false]);
-        let stops = judge.rec.enabled_stops.take();
-        (ends, stops, judge.rec.unconditional_refs)
+        (ends, judge.rec.enabled_stops.take())
     } else {
-        let stops = interp.rec.enabled_stops.take();
-        (
-            ends,
-            stops,
-            std::mem::take(&mut interp.rec.unconditional_refs),
-        )
+        (ends, interp.rec.enabled_stops.take())
     };
     let enabled = enabled_base.is_some().then(|| {
         let ends = ends.as_ref().map(|end| match end {
@@ -149,32 +142,23 @@ fn extract(
         });
         sql_enabled(ends, stops)
     });
-    if interp.env_default_used
-        && stopped_with_defaults
-        && !matches!(enabled, Some(SqlEnabled::Disabled))
-    {
-        // A default stopped rendering where another environment may not:
-        // keep the dependencies after the stop.
+    if interp.env_default_used && interp.stopped && !matches!(enabled, Some(SqlEnabled::Disabled)) {
+        // A default stopped rendering, on either pass, where another
+        // environment may not: keep the dependencies after the stop.
         interp = render(true, true, &[false, true]).0;
     }
-    let accepted = match &ends {
-        Some(Ok(Some(end))) => Some(end.accepted.clone()),
-        _ => None,
-    };
     let mut rec = interp.rec;
-    // The refs called where the path had no condition, or accepted on
-    // every path that reaches the end of the first rendering.
-    let unconditional_refs = rec
-        .refs
-        .iter()
-        .filter(|call| {
-            direct.contains(*call)
-                || accepted.as_ref().is_some_and(|accepted| {
-                    accepted.contains(&value::AcceptedCall::Ref((*call).clone()))
-                })
-        })
-        .cloned()
-        .collect();
+    // The refs called on every path that reaches the end of the first
+    // rendering.
+    let unconditional_refs = match &ends {
+        Some(Ok(Some(end))) => rec
+            .refs
+            .iter()
+            .filter(|call| end.called.contains(*call))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
     if rec.materialized_unknown {
         rec.config.materialized = None;
     }

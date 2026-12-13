@@ -6,7 +6,7 @@ impl<'a> Interp<'a> {
     // ----- statements -----------------------------------------------------
 
     /// Run the template body. Returns the `enabled` config of the paths
-    /// that reach its end and the calls accepted on every one of them, or
+    /// that reach its end and the refs called on every one of them, or
     /// `None` when every path stopped.
     pub(crate) fn run_template(&mut self, body: &'a [Stmt]) -> Ev<Option<TemplateEnd>> {
         self.template = Some(body);
@@ -29,17 +29,17 @@ impl<'a> Interp<'a> {
             ]
             .into_iter()
             .flatten()
-            .map(|state| (state.path, state.enabled, state.accepted))
-            .reduce(|(a_path, a, a_accepted), (b_path, b, b_accepted)| {
+            .map(|state| (state.path, state.enabled, state.called))
+            .reduce(|(a_path, a, a_called), (b_path, b, b_called)| {
                 let causes = a_path.union(&b_path);
-                let accepted = accepted_on_both(&a_accepted, &b_accepted);
-                (causes.clone(), a.merge(&b, &causes), accepted)
+                let called = accepted_on_both(&a_called, &b_called);
+                (causes.clone(), a.merge(&b, &causes), called)
             })
-            .map(|(_, enabled, accepted)| TemplateEnd { enabled, accepted })),
+            .map(|(_, enabled, called)| TemplateEnd { enabled, called })),
             Err(Signal::Abort) => Ok(None),
             Err(Signal::Return(_)) => Ok(Some(TemplateEnd {
                 enabled: initial,
-                accepted: Arc::default(),
+                called: Arc::default(),
             })),
             Err(signal @ (Signal::Budget | Signal::ProofRejected)) => Err(signal),
         }
@@ -417,10 +417,7 @@ impl<'a> Interp<'a> {
             let mut probe = st.clone();
             probe.scopes.push(Scope::new());
             self.assign(&mut probe, target, item.clone())?;
-            let maybe_skipped = std::mem::replace(&mut self.maybe_skipped, !passing.is_empty());
-            let value = self.eval(&mut probe, filter);
-            self.maybe_skipped = maybe_skipped;
-            let value = match value {
+            let value = match self.eval(&mut probe, filter) {
                 // The filter stops rendering for this item. It surely runs
                 // while no item before it may have passed; after one has,
                 // the body may break or return before it.
@@ -448,6 +445,7 @@ impl<'a> Interp<'a> {
             // surely runs while no item before it may have passed.
             if passing.is_empty() {
                 st.accepted = probe.accepted.clone();
+                st.called = probe.called.clone();
             }
             match self.truth(&probe, &value, filter.span) {
                 Truth::Known(true) => passing.push((item.clone(), None)),

@@ -361,6 +361,10 @@ pub(crate) struct State {
     /// path. Accepting one again cannot change the dependencies, whatever
     /// the conditions since.
     pub(crate) accepted: Arc<HashSet<AcceptedCall>>,
+    /// The refs called on every way to this point of the path, also in the
+    /// macros it called. Unlike `accepted`, a macro passes them back to its
+    /// caller, unless the macro was chosen under a dispatch assumption.
+    pub(crate) called: Arc<HashSet<RefCall>>,
     /// The `enabled` config set on this path, for a model whose `config()`
     /// calls are evaluated.
     pub(crate) enabled: PathEnabled,
@@ -464,6 +468,7 @@ impl State {
             out,
             path,
             accepted: Arc::default(),
+            called: Arc::default(),
             enabled: PathEnabled::default(),
         }
     }
@@ -480,6 +485,13 @@ impl State {
             Arc::make_mut(&mut self.accepted).insert(call);
         }
         false
+    }
+
+    /// Record that `call` was called on this path. Bounded as `accepted`.
+    pub(crate) fn record_called(&mut self, call: &RefCall) {
+        if self.called.len() < MAX_ACCEPTED_CALLS && !self.called.contains(call) {
+            Arc::make_mut(&mut self.called).insert(call.clone());
+        }
     }
 
     /// Move the state out, leaving an empty one. Used where a statement
@@ -694,10 +706,10 @@ fn merge_heap_obj(a: &HeapObj, b: &HeapObj, causes: &Causes) -> HeapObj {
 
 /// The calls in both sets. Shares the smaller set when it is the result,
 /// as when only one path accepted more calls.
-pub(crate) fn accepted_on_both(
-    a: &Arc<HashSet<AcceptedCall>>,
-    b: &Arc<HashSet<AcceptedCall>>,
-) -> Arc<HashSet<AcceptedCall>> {
+pub(crate) fn accepted_on_both<T: Eq + std::hash::Hash + Clone>(
+    a: &Arc<HashSet<T>>,
+    b: &Arc<HashSet<T>>,
+) -> Arc<HashSet<T>> {
     let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     if Arc::ptr_eq(small, large) || small.iter().all(|call| large.contains(call)) {
         return small.clone();
@@ -751,11 +763,13 @@ impl Split<'_> {
 pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State {
     // Only what both paths accepted is accepted after them.
     let accepted = accepted_on_both(&a.accepted, &b.accepted);
+    let called = accepted_on_both(&a.called, &b.called);
     let causes = split.causes(&a.path, &b.path);
     let enabled = a.enabled.merge(&b.enabled, &causes);
     if a.same(&b) {
         return State {
             accepted,
+            called,
             enabled,
             ..a
         };
@@ -813,6 +827,7 @@ pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State 
         out,
         path: common,
         accepted,
+        called,
         enabled,
     }
 }
