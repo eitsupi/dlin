@@ -357,6 +357,15 @@ pub(crate) struct State {
     pub(crate) out: Output,
     /// Reasons of the unknown conditions this path depends on.
     pub(crate) path: Causes,
+    pub(crate) facts: Arc<PathFacts>,
+}
+
+/// What a path has done besides its variables and output. Kept behind one
+/// pointer so that a state stays small: the interpreter's frames hold many
+/// states, and a chain of calls as deep as the limit allows must fit in
+/// the stack of a thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PathFacts {
     /// The dependencies already accepted on every way to this point of the
     /// path. Accepting one again cannot change the dependencies, whatever
     /// the conditions since.
@@ -467,9 +476,7 @@ impl State {
             heap,
             out,
             path,
-            accepted: Arc::default(),
-            called: Arc::default(),
-            enabled: PathEnabled::default(),
+            facts: Arc::default(),
         }
     }
 
@@ -478,20 +485,28 @@ impl State {
     /// the sets, so it is bounded: calls beyond the bound are not tracked
     /// and keep their conditions.
     pub(crate) fn accept_call(&mut self, call: AcceptedCall) -> bool {
-        if self.accepted.contains(&call) {
+        if self.facts.accepted.contains(&call) {
             return true;
         }
-        if self.accepted.len() < MAX_ACCEPTED_CALLS {
-            Arc::make_mut(&mut self.accepted).insert(call);
+        if self.facts.accepted.len() < MAX_ACCEPTED_CALLS {
+            Arc::make_mut(&mut self.facts_mut().accepted).insert(call);
         }
         false
     }
 
     /// Record that `call` was called on this path. Bounded as `accepted`.
     pub(crate) fn record_called(&mut self, call: &RefCall) {
-        if self.called.len() < MAX_ACCEPTED_CALLS && !self.called.contains(call) {
-            Arc::make_mut(&mut self.called).insert(call.clone());
+        if self.facts.called.len() < MAX_ACCEPTED_CALLS && !self.facts.called.contains(call) {
+            Arc::make_mut(&mut self.facts_mut().called).insert(call.clone());
         }
+    }
+
+    pub(crate) fn enabled(&self) -> &PathEnabled {
+        &self.facts.enabled
+    }
+
+    pub(crate) fn facts_mut(&mut self) -> &mut PathFacts {
+        Arc::make_mut(&mut self.facts)
     }
 
     /// Move the state out, leaving an empty one. Used where a statement
@@ -521,7 +536,7 @@ impl State {
 
     pub(crate) fn same(&self, other: &State) -> bool {
         self.path == other.path
-            && self.enabled == other.enabled
+            && self.facts.enabled == other.facts.enabled
             && self.out.same(&other.out)
             && self.scopes.len() == other.scopes.len()
             && self.scopes.iter().zip(&other.scopes).all(|(a, b)| {
@@ -762,17 +777,18 @@ impl Split<'_> {
 /// Merge two states of the same frame reached on paths that split at `split`.
 pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State {
     // Only what both paths accepted is accepted after them.
-    let accepted = accepted_on_both(&a.accepted, &b.accepted);
-    let called = accepted_on_both(&a.called, &b.called);
     let causes = split.causes(&a.path, &b.path);
-    let enabled = a.enabled.merge(&b.enabled, &causes);
+    let facts = if Arc::ptr_eq(&a.facts, &b.facts) {
+        a.facts.clone()
+    } else {
+        Arc::new(PathFacts {
+            accepted: accepted_on_both(&a.facts.accepted, &b.facts.accepted),
+            called: accepted_on_both(&a.facts.called, &b.facts.called),
+            enabled: a.facts.enabled.merge(&b.facts.enabled, &causes),
+        })
+    };
     if a.same(&b) {
-        return State {
-            accepted,
-            called,
-            enabled,
-            ..a
-        };
+        return State { facts, ..a };
     }
     let common = a.path.intersection(&b.path);
     let scopes = a
@@ -826,9 +842,7 @@ pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State 
         heap,
         out,
         path: common,
-        accepted,
-        called,
-        enabled,
+        facts,
     }
 }
 

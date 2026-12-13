@@ -17,9 +17,9 @@ impl<'a> Interp<'a> {
             Causes::default(),
         );
         if let Some(base) = &self.enabled_base {
-            state.enabled.value = base.clone();
+            state.facts_mut().enabled.value = base.clone();
         }
-        let initial = state.enabled.clone();
+        let initial = state.enabled().clone();
         match self.exec_block(state, body) {
             Ok(flow) => Ok([
                 flow.normal,
@@ -29,7 +29,10 @@ impl<'a> Interp<'a> {
             ]
             .into_iter()
             .flatten()
-            .map(|state| (state.path, state.enabled, state.called))
+            .map(|state| {
+                let facts = Arc::unwrap_or_clone(state.facts);
+                (state.path, facts.enabled, facts.called)
+            })
             .reduce(|(a_path, a, a_called), (b_path, b, b_called)| {
                 let causes = a_path.union(&b_path);
                 let called = accepted_on_both(&a_called, &b_called);
@@ -83,6 +86,11 @@ impl<'a> Interp<'a> {
     }
 
     /// Execute one statement. `Ok(None)` continues with `st`.
+    ///
+    /// The other statements are executed in a function of their own: a
+    /// chain of macro calls and var templates recurses through `Emit` and
+    /// `If`, and its stack frames must not hold the temporaries of every
+    /// statement.
     pub(super) fn exec_stmt_inner(&mut self, st: &mut State, stmt: &Stmt) -> Ev<Option<Flow>> {
         if self.proof.is_some() && !Self::proof_statement(stmt) {
             return Err(Signal::ProofRejected);
@@ -95,8 +103,12 @@ impl<'a> Interp<'a> {
                     self.eval(st, expr)?
                 };
                 self.emit(st, &value, expr.span)?;
+                Ok(None)
             }
-            Stmt::Raw(text) => self.append_output(st, text, None)?,
+            Stmt::Raw(text) => {
+                self.append_output(st, text, None)?;
+                Ok(None)
+            }
             Stmt::If {
                 cond,
                 then,
@@ -106,7 +118,7 @@ impl<'a> Interp<'a> {
                 // The branches can only end normally or run out of budget,
                 // so `st` is not read again.
                 let state = st.take();
-                return match self.truth(&state, &value, cond.span) {
+                match self.truth(&state, &value, cond.span) {
                     Truth::Known(true) => {
                         self.scan_skipped(otherwise);
                         self.exec_block(state, then).map(Some)
@@ -118,7 +130,17 @@ impl<'a> Interp<'a> {
                     Truth::Unknown(causes) => {
                         self.branch(state, &causes, then, otherwise).map(Some)
                     }
-                };
+                }
+            }
+            _ => self.exec_other_stmt(st, stmt),
+        }
+    }
+
+    /// Execute a statement other than `Emit`, `Raw` and `If`.
+    fn exec_other_stmt(&mut self, st: &mut State, stmt: &Stmt) -> Ev<Option<Flow>> {
+        match stmt {
+            Stmt::Emit(_) | Stmt::Raw(_) | Stmt::If { .. } => {
+                unreachable!("executed by exec_stmt_inner")
             }
             Stmt::For {
                 target,
@@ -444,8 +466,10 @@ impl<'a> Interp<'a> {
             // items before it that passed, which may break or return. It
             // surely runs while no item before it may have passed.
             if passing.is_empty() {
-                st.accepted = probe.accepted.clone();
-                st.called = probe.called.clone();
+                let (accepted, called) = (probe.facts.accepted.clone(), probe.facts.called.clone());
+                let facts = st.facts_mut();
+                facts.accepted = accepted;
+                facts.called = called;
             }
             match self.truth(&probe, &value, filter.span) {
                 Truth::Known(true) => passing.push((item.clone(), None)),

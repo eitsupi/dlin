@@ -724,13 +724,14 @@ impl<'a> Interp<'a> {
             }
             Truth::Known(true) => {}
             Truth::Unknown(causes) => {
-                st.enabled.may_stop = Some(match st.enabled.may_stop.take() {
+                let enabled = &mut st.facts_mut().enabled;
+                enabled.may_stop = Some(match enabled.may_stop.take() {
                     Some(stops) => stops.union(&causes),
                     None => causes,
                 });
             }
         }
-        st.enabled.value = value;
+        st.facts_mut().enabled.value = value;
         Ok(())
     }
 

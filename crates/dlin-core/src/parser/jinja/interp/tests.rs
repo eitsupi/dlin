@@ -843,6 +843,20 @@ fn recursion_is_bounded() {
     assert_eq!(codes(&e), vec!["analysis_limit_reached"]);
 }
 
+#[test]
+fn recursion_through_branches_is_bounded() {
+    let e = extract_with(
+        "{{ m() }}",
+        &[r#"{% macro m() %}{% if target.name == 'x' %}{{ m() }}{% endif %}{% endmacro %}"#],
+        &[],
+    );
+    assert!(
+        codes(&e).contains(&"analysis_limit_reached"),
+        "{:?}",
+        e.reasons
+    );
+}
+
 // ----- calls that hide dependencies ------------------------------------
 
 #[test]

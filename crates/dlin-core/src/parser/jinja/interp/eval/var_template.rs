@@ -80,9 +80,7 @@ impl Interp<'_> {
                         Output::Known(String::new()),
                         caller.path.clone(),
                     );
-                    frame.accepted = caller.accepted.clone();
-                    frame.called = caller.called.clone();
-                    frame.enabled = caller.enabled.clone();
+                    frame.facts = caller.facts.clone();
                     self.depth += 1;
                     self.var_template_tokens += token_count;
                     let result = self.exec_block(frame, &template.body);
@@ -96,8 +94,11 @@ impl Interp<'_> {
                     } else if let Some(state) = flow.normal {
                         // The rendering runs in the model's context, so
                         // its `config()` calls apply to the model.
-                        caller.called = state.called;
-                        caller.enabled = state.enabled;
+                        if !Arc::ptr_eq(&caller.facts, &state.facts) {
+                            let facts = caller.facts_mut();
+                            facts.called = state.facts.called.clone();
+                            facts.enabled = state.facts.enabled.clone();
+                        }
                         return Ok(match state.out {
                             Output::Known(text) => AValue::Known(Value::from(text)),
                             output => output.into_value(),

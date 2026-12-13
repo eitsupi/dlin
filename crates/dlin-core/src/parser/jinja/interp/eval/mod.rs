@@ -412,8 +412,9 @@ impl<'a> Interp<'a> {
     /// is common (macros of packages not installed, adapter dispatch) and
     /// rarely calls `config()`. Only a model's `enabled` is evaluated.
     fn may_set_enabled(&self, st: &mut State, causes: &Causes) {
-        if self.enabled_base.is_some() {
-            st.enabled.may_enable(causes);
+        // A true value stays, so a shared state is not copied for it.
+        if self.enabled_base.is_some() && st.enabled().value != ConfigBool::Known(true) {
+            st.facts_mut().enabled.may_enable(causes);
         }
     }
 

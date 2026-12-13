@@ -404,9 +404,7 @@ impl<'a> Interp<'a> {
         let heap = std::mem::take(&mut st.heap);
         let mut frame = State::new(scopes, heap, Output::Known(String::new()), st.path.clone());
         // The macro runs after what its caller accepted.
-        frame.accepted = st.accepted.clone();
-        frame.called = st.called.clone();
-        frame.enabled = st.enabled.clone();
+        frame.facts = st.facts.clone();
         let mut positional = args.into_iter();
         // An unknown `**kwargs` may supply any parameter that is not given
         // positionally.
@@ -465,11 +463,18 @@ impl<'a> Interp<'a> {
         match merge_ret_split(normal, flow.ret, split) {
             Some((state, value)) => {
                 st.heap = state.heap;
-                st.enabled = state.enabled;
                 // The refs of an implementation chosen under an assumption
                 // are not called whichever one runs.
-                if target.dispatch_assumptions.is_none() {
-                    st.called = state.called;
+                if !Arc::ptr_eq(&st.facts, &state.facts) {
+                    let called = target
+                        .dispatch_assumptions
+                        .is_none()
+                        .then(|| state.facts.called.clone());
+                    let facts = st.facts_mut();
+                    facts.enabled = state.facts.enabled.clone();
+                    if let Some(called) = called {
+                        facts.called = called;
+                    }
                 }
                 Ok(value)
             }
