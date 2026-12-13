@@ -540,7 +540,7 @@ pub(super) fn compute_column_impact(
             None => continue,
         };
         for dep_uid in dependents {
-            let Some(dep_node) = manifest.nodes.get(dep_uid) else {
+            let Some(dep_node) = manifest.enabled_node(dep_uid) else {
                 continue;
             };
             if dep_node.resource_type == "snapshot" {
@@ -1300,12 +1300,13 @@ pub(super) fn build_downstream_model_map(manifest: &Manifest) -> HashMap<String,
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
 
     for node in manifest.nodes.values() {
-        if !matches!(node.resource_type.as_str(), "model" | "snapshot") {
+        if !matches!(node.resource_type.as_str(), "model" | "snapshot") || node.config.disables() {
             continue;
         }
         for dep_id in &node.depends_on.nodes {
             if let Some(dep_node) = manifest.nodes.get(dep_id)
                 && matches!(dep_node.resource_type.as_str(), "model" | "snapshot")
+                && !dep_node.config.disables()
             {
                 map.entry(dep_node.unique_id.clone())
                     .or_default()

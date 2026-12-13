@@ -254,6 +254,7 @@ pub(super) fn compute_column_lineage_internal(
                 .values()
                 .filter(|node| {
                     node.resource_type == "snapshot"
+                        && !node.config.disables()
                         && (node.unique_id == model_name
                             || node.unique_id.ends_with(&format!(".{model_name}")))
                 })
@@ -654,6 +655,7 @@ pub(super) fn find_model_by_name<'a>(
 ) -> Option<&'a crate::parser::manifest::ManifestNode> {
     if let Some(node) = manifest.nodes.get(name)
         && node.resource_type == "model"
+        && !node.config.disables()
     {
         return Some(node);
     }
@@ -673,7 +675,11 @@ pub(super) fn model_candidates_by_name<'a>(
     let mut matches = manifest
         .nodes
         .values()
-        .filter(|node| node.resource_type == "model" && node.unique_id.ends_with(&suffix))
+        .filter(|node| {
+            node.resource_type == "model"
+                && !node.config.disables()
+                && node.unique_id.ends_with(&suffix)
+        })
         .collect::<Vec<_>>();
     matches.sort_unstable_by(|left, right| left.unique_id.cmp(&right.unique_id));
     matches
@@ -686,5 +692,5 @@ pub(super) fn find_model_by_unique_id<'a>(
     manifest
         .nodes
         .get(unique_id)
-        .filter(|node| node.resource_type == "model")
+        .filter(|node| node.resource_type == "model" && !node.config.disables())
 }

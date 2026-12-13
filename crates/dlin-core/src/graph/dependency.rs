@@ -176,6 +176,16 @@ pub enum DependencyReason<L> {
         version: Option<String>,
         at: L,
     },
+    /// A `ref()` that names only disabled models. dbt fails to parse such
+    /// a project; the edge is left out, as the target is not built.
+    /// `target` is the disabled model the call selects.
+    DisabledRef {
+        name: String,
+        package: Option<String>,
+        version: Option<String>,
+        target: String,
+        at: L,
+    },
     /// A `source()` whose target is not declared in the project.
     UnresolvedSource {
         source: String,
@@ -329,6 +339,7 @@ pub enum PackageMacroFailure {
 #[serde(rename_all = "snake_case")]
 pub enum DependencyReasonCode {
     UnresolvedRef,
+    DisabledRef,
     UnresolvedSource,
     UnresolvedVar,
     CyclicVarTemplate,
@@ -357,6 +368,7 @@ impl DependencyReasonCode {
     /// Every reason type.
     pub const ALL: &'static [Self] = &[
         Self::UnresolvedRef,
+        Self::DisabledRef,
         Self::UnresolvedSource,
         Self::UnresolvedVar,
         Self::CyclicVarTemplate,
@@ -384,6 +396,7 @@ impl DependencyReasonCode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::UnresolvedRef => "unresolved_ref",
+            Self::DisabledRef => "disabled_ref",
             Self::UnresolvedSource => "unresolved_source",
             Self::UnresolvedVar => "unresolved_var",
             Self::CyclicVarTemplate => "cyclic_var_template",
@@ -426,6 +439,7 @@ impl<L> DependencyReason<L> {
     pub fn reason_code(&self) -> DependencyReasonCode {
         match self {
             Self::UnresolvedRef { .. } => DependencyReasonCode::UnresolvedRef,
+            Self::DisabledRef { .. } => DependencyReasonCode::DisabledRef,
             Self::UnresolvedSource { .. } => DependencyReasonCode::UnresolvedSource,
             Self::UnresolvedVar { .. } => DependencyReasonCode::UnresolvedVar,
             Self::CyclicVarTemplate { .. } => DependencyReasonCode::CyclicVarTemplate,
@@ -481,6 +495,7 @@ impl<L> DependencyReason<L> {
     pub fn at(&self) -> Option<&L> {
         match self {
             Self::UnresolvedRef { at, .. }
+            | Self::DisabledRef { at, .. }
             | Self::UnresolvedSource { at, .. }
             | Self::UnresolvedVar { at, .. }
             | Self::CyclicVarTemplate { at }
@@ -519,6 +534,19 @@ impl<L> DependencyReason<L> {
                 name,
                 package,
                 version,
+                at: f(at),
+            },
+            R::DisabledRef {
+                name,
+                package,
+                version,
+                target,
+                at,
+            } => R::DisabledRef {
+                name,
+                package,
+                version,
+                target,
                 at: f(at),
             },
             R::UnresolvedSource { source, table, at } => R::UnresolvedSource {

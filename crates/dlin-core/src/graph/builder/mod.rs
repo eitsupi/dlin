@@ -1,7 +1,7 @@
 use anyhow::Result;
 use petgraph::stable_graph::NodeIndex;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use std::path::PathBuf;
@@ -16,8 +16,9 @@ use crate::graph::dependency::{
 use crate::graph::types::{ExposureInfo, OwnerInfo};
 use crate::parser::columns::extract_select_columns;
 use crate::parser::discovery::{DiscoveredFiles, SkippedInput};
+use crate::parser::jinja::interp::SqlEnabled;
 use crate::parser::jinja::interp::{DependencyExtraction, MacroLibrary, PackageLibrary};
-use crate::parser::project::sql_file_stem;
+use crate::parser::project::{ModelConfigs, sql_file_stem};
 use crate::parser::sql::recovery::literal_calls;
 use crate::parser::sql::{RefCall, SourceCall};
 use crate::parser::yaml_schema::{
@@ -81,6 +82,17 @@ struct GraphBuilder<'a> {
     /// The project's macros and vars, for the Jinja written in YAML.
     library: &'a MacroLibrary,
     vars: &'a HashMap<String, serde_json::Value>,
+    /// Models known to be disabled, by unique_id, with their file. They are
+    /// not in the graph; a `ref()` that selects one is told apart from one
+    /// that matches nothing.
+    disabled: HashMap<String, PathBuf>,
+    /// Unversioned model IDs whose latest version is disabled, with that
+    /// version's ID. dbt does not fall back to an earlier version.
+    disabled_aliases: HashMap<String, String>,
+    /// The files of the models known to be disabled, as
+    /// [`Self::display_path`] gives them, with their unique_id. A disabled
+    /// file can share its ID with an enabled one, which dbt allows.
+    disabled_files: BTreeMap<String, String>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -93,6 +105,9 @@ impl<'a> GraphBuilder<'a> {
         Self {
             library,
             vars,
+            disabled: HashMap::new(),
+            disabled_aliases: HashMap::new(),
+            disabled_files: BTreeMap::new(),
             graph: LineageGraph::new(),
             node_map: HashMap::new(),
             project_name: project_name.to_string(),
@@ -138,6 +153,7 @@ impl<'a> GraphBuilder<'a> {
             var_template: site.var_template.clone(),
         };
         YamlDependencies {
+            unconditional_refs: extraction.unconditional_refs,
             refs: extraction
                 .refs
                 .into_iter()
@@ -215,17 +231,59 @@ impl<'a> GraphBuilder<'a> {
                 });
             }
         }
+        let disabled = self.disabled_target(call);
         let dep_idx = self.get_or_create_phantom_ref(&call.name, call.version.clone());
         if self.graph[dep_idx].node_type == NodeType::Phantom {
-            reasons.push(DependencyReason::UnresolvedRef {
-                name: call.name.clone(),
-                package: call.package.clone(),
-                version: call.version.clone(),
-                at,
+            reasons.push(match disabled {
+                Some(target) => DependencyReason::DisabledRef {
+                    name: call.name.clone(),
+                    package: call.package.clone(),
+                    version: call.version.clone(),
+                    target,
+                    at,
+                },
+                None => DependencyReason::UnresolvedRef {
+                    name: call.name.clone(),
+                    package: call.package.clone(),
+                    version: call.version.clone(),
+                    at,
+                },
             });
         }
         self.graph
             .add_edge(dep_idx, owner, EdgeData::direct(edge_type));
+    }
+
+    /// The disabled model a `ref()` of the project selects, when it selects
+    /// no node of the graph. A phantom standing for it does not count.
+    fn disabled_target(&self, call: &RefCall) -> Option<String> {
+        if call
+            .package
+            .as_ref()
+            .is_some_and(|package| *package != self.project_name)
+        {
+            return None;
+        }
+        let id = match &call.version {
+            Some(version) => format!("model.{}.v{}", call.name, version),
+            None => resolve_ref(&call.name, &self.node_map),
+        };
+        self.disabled_id(&id)
+    }
+
+    /// The disabled model `id` stands for, when no node of the graph does.
+    fn disabled_id(&self, id: &str) -> Option<String> {
+        if self
+            .node_map
+            .get(id)
+            .is_some_and(|&idx| self.graph[idx].node_type != NodeType::Phantom)
+        {
+            return None;
+        }
+        if self.disabled.contains_key(id) {
+            return Some(id.to_string());
+        }
+        self.disabled_aliases.get(id).cloned()
     }
 
     /// Resolve a `source()` of the node at `owner` and add its edge, like
@@ -265,6 +323,10 @@ impl<'a> GraphBuilder<'a> {
     /// Also records `from` in the target node's `aliases` list so that the alias
     /// survives after `build_graph` discards the node_map.
     fn add_alias(&mut self, from: String, to: &str) {
+        if !self.node_map.contains_key(to) && self.disabled.contains_key(to) {
+            self.disabled_aliases.insert(from, to.to_string());
+            return;
+        }
         let idx = if let Some(&existing) = self.node_map.get(to) {
             existing
         } else {
@@ -283,6 +345,7 @@ impl<'a> GraphBuilder<'a> {
                 dependency_analysis: DependencyAnalysis::not_assessed(
                     NotAssessedScope::PhantomDependencies,
                 ),
+                enablement: None,
             })
         };
         if let std::collections::hash_map::Entry::Vacant(e) = self.node_map.entry(from.clone()) {
@@ -326,6 +389,7 @@ impl<'a> GraphBuilder<'a> {
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::PhantomDependencies,
             ),
+            enablement: None,
         })
     }
 
@@ -350,6 +414,7 @@ impl<'a> GraphBuilder<'a> {
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::PhantomDependencies,
             ),
+            enablement: None,
         })
     }
 }
@@ -365,6 +430,7 @@ fn read_file(path: &Path) -> Result<String> {
     })
 }
 
+mod enabled;
 mod project_yaml;
 
 /// Extract the file stem as a string, defaulting to "unknown"
@@ -406,7 +472,39 @@ fn process_model_files(
     vars: &HashMap<String, serde_json::Value>,
     stem_to_versioned: &HashMap<String, (String, String)>,
     library: &MacroLibrary,
+    model_configs: &ModelConfigs,
 ) -> ModelDependencies {
+    // The `enabled` of a model before its SQL is rendered. An analysis's is
+    // not evaluated.
+    let enabled_base = |sql_path: &Path| {
+        let stem = file_stem_str(sql_path);
+        let (name, version) = match stem_to_versioned.get(&stem) {
+            Some((versioned_id, base_name)) => (
+                base_name.as_str(),
+                versioned_id
+                    .strip_prefix(&format!("model.{base_name}.v"))
+                    .map(str::to_string),
+            ),
+            None => (stem.as_str(), None),
+        };
+        let meta = model_meta.get(name);
+        let fqn = model_configs.fqn(sql_path, name, version.as_deref());
+        let yaml = |value: Option<&serde_json::Value>| {
+            value.and_then(|value| enabled::yaml_bool(value, library, vars))
+        };
+        enabled::merge(
+            enabled::project_layers(model_configs, &fqn)
+                .into_iter()
+                .chain([
+                    yaml(meta.and_then(|meta| meta.enabled.as_ref())),
+                    yaml(meta.and_then(|meta| {
+                        version
+                            .as_ref()
+                            .and_then(|version| meta.version_enabled.get(version))
+                    })),
+                ]),
+        )
+    };
     // Parallel phase: read and extract the files concurrently.
     let extractions: Vec<ModelExtraction> = files
         .model_sql_files
@@ -425,7 +523,12 @@ fn process_model_files(
                 model_name: file_stem_str(sql_path),
                 analysis,
                 extraction: sql_content.map(|content| {
-                    crate::parser::jinja::interp::extract_model_dependencies(content, library, vars)
+                    crate::parser::jinja::interp::extract_model_dependencies(
+                        content,
+                        library,
+                        vars,
+                        (!analysis).then(|| enabled_base(sql_path)),
+                    )
                 }),
                 columns: sql_content.map(extract_select_columns).unwrap_or_default(),
             }
@@ -437,26 +540,12 @@ fn process_model_files(
     let mut dependencies: ModelDependencies = HashMap::new();
 
     for me in extractions {
-        let key = (me.analysis, me.model_name.clone());
-        if let Some(existing_path) = model_name_paths.get(&key) {
-            crate::warn!(
-                "duplicate {} name '{}' in {} and {}",
-                if me.analysis { "analysis" } else { "model" },
-                me.model_name,
-                existing_path.display(),
-                me.sql_path.display()
-            );
-        }
-        model_name_paths.insert(key, me.sql_path.clone());
-
-        let sql_config = match me.extraction {
-            Some(ext) => {
-                let config = ext.config.clone();
-                dependencies.insert(me.sql_path.clone(), ext);
-                config
-            }
-            None => Default::default(),
-        };
+        let enabled = me.extraction.as_ref().and_then(|ext| ext.enabled.clone());
+        let sql_config = me
+            .extraction
+            .as_ref()
+            .map(|ext| ext.config.clone())
+            .unwrap_or_default();
 
         // Resolve versioned unique_id and base model name for YAML metadata lookup.
         let (unique_id, label, meta_key) = if me.analysis {
@@ -480,6 +569,50 @@ fn process_model_files(
             (uid, me.model_name.clone(), Some(me.model_name.as_str()))
         };
 
+        let relative_path = me
+            .sql_path
+            .strip_prefix(project_dir)
+            .unwrap_or(&me.sql_path)
+            .to_path_buf();
+        // A disabled model is not built, so it is left out of the graph and
+        // its own dependencies are not recorded.
+        let enablement = match enabled {
+            Some(SqlEnabled::Disabled) => {
+                gb.disabled_files
+                    .insert(gb.display_path(&me.sql_path), unique_id.clone());
+                gb.disabled.entry(unique_id).or_insert(relative_path);
+                continue;
+            }
+            Some(SqlEnabled::Unknown(reasons)) => {
+                let path = gb.display_path(&me.sql_path);
+                Some(Enablement::Unknown {
+                    reasons: reasons
+                        .into_iter()
+                        .map(|reason| {
+                            reason.map_site(|site| site.at_node(unique_id.clone(), path.clone()))
+                        })
+                        .collect(),
+                })
+            }
+            Some(SqlEnabled::Enabled) | None => None,
+        };
+        // dbt allows a disabled model to share its name with another.
+        let key = (me.analysis, me.model_name.clone());
+        if let Some(existing_path) = model_name_paths.get(&key) {
+            crate::warn!(
+                "duplicate {} name '{}' in {} and {}",
+                if me.analysis { "analysis" } else { "model" },
+                me.model_name,
+                existing_path.display(),
+                me.sql_path.display()
+            );
+        }
+        model_name_paths.insert(key, me.sql_path.clone());
+
+        if let Some(ext) = me.extraction {
+            dependencies.insert(me.sql_path.clone(), ext);
+        }
+
         let yaml_meta = meta_key.and_then(|key| model_meta.get(key));
 
         let materialization = sql_config
@@ -492,12 +625,6 @@ fn process_model_files(
         }
         tags.sort();
         tags.dedup();
-
-        let relative_path = me
-            .sql_path
-            .strip_prefix(project_dir)
-            .unwrap_or(&me.sql_path)
-            .to_path_buf();
 
         // Prefer YAML-defined columns; fall back to SQL extraction (best-effort)
         let columns = match yaml_meta {
@@ -523,6 +650,7 @@ fn process_model_files(
             // Filled in by `process_sql_edges` once its dependencies are
             // resolved.
             dependency_analysis: DependencyAnalysis::new([]),
+            enablement,
         });
     }
 
@@ -556,6 +684,7 @@ fn process_simple_nodes(
             // A seed has no dependencies. A snapshot's are added by
             // `process_sql_edges`.
             dependency_analysis: DependencyAnalysis::new([]),
+            enablement: None,
         });
     }
 }
@@ -612,8 +741,49 @@ fn process_sql_edges(
         let node_name = file_stem_str(sql_path);
         let node_unique_id = format!("{}.{}", file_type, node_name);
 
-        // Create test nodes on the fly
-        if *file_type == "test" {
+        // For model files, resolve via stem_to_versioned to get the exact versioned
+        // node ID. This avoids the collision where node_map["model.my_model"] already
+        // points to the latest-version alias rather than the file being processed.
+        let lookup_id = if *file_type == "model" {
+            stem_to_versioned
+                .get(&node_name)
+                .map(|(versioned_id, _)| versioned_id.as_str())
+                .unwrap_or(&node_unique_id)
+        } else {
+            &node_unique_id
+        };
+        let is_test = *file_type == "test";
+        // A disabled model has no node, though a phantom may stand for it.
+        if (*file_type == "model" && gb.disabled_files.contains_key(&gb.display_path(sql_path)))
+            || (!is_test && !gb.node_map.contains_key(lookup_id))
+        {
+            continue;
+        }
+
+        // Model files were extracted already, and the others above.
+        let owned;
+        let extraction = match model_dependencies.get(*sql_path) {
+            Some(extraction) => extraction,
+            None => {
+                owned = match extracted.remove(*sql_path) {
+                    Some(extraction) => extraction?,
+                    None => extract_sql(&read_file(sql_path)?, library, vars),
+                };
+                &owned
+            }
+        };
+
+        // Create test nodes on the fly. dbt disables a test that references
+        // a disabled model. A reference under a condition that is not known
+        // keeps the test, and the reference has a `disabled_ref` reason.
+        if is_test {
+            if extraction
+                .unconditional_refs
+                .iter()
+                .any(|call| gb.disabled_target(call).is_some())
+            {
+                continue;
+            }
             let relative_path = sql_path
                 .strip_prefix(project_dir)
                 .unwrap_or(sql_path)
@@ -631,40 +801,10 @@ fn process_sql_edges(
                 aliases: vec![],
                 // Filled in below once its dependencies are resolved.
                 dependency_analysis: DependencyAnalysis::new([]),
+                enablement: None,
             });
         }
-
-        // For model files, resolve via stem_to_versioned to get the exact versioned
-        // node ID. This avoids the collision where node_map["model.my_model"] already
-        // points to the latest-version alias rather than the file being processed.
-        let current_idx = if *file_type == "model" {
-            let lookup_id = stem_to_versioned
-                .get(&node_name)
-                .map(|(versioned_id, _)| versioned_id.as_str())
-                .unwrap_or(&node_unique_id);
-            match gb.node_map.get(lookup_id) {
-                Some(&idx) => idx,
-                None => continue,
-            }
-        } else {
-            match gb.node_map.get(&node_unique_id) {
-                Some(&idx) => idx,
-                None => continue,
-            }
-        };
-
-        // Model files were extracted already, and the others above.
-        let owned;
-        let extraction = match model_dependencies.get(*sql_path) {
-            Some(extraction) => extraction,
-            None => {
-                owned = match extracted.remove(*sql_path) {
-                    Some(extraction) => extraction?,
-                    None => extract_sql(&read_file(sql_path)?, library, vars),
-                };
-                &owned
-            }
-        };
+        let current_idx = gb.node_map[lookup_id];
 
         let owner_id = gb.graph[current_idx].unique_id.clone();
         let path = gb.display_path(sql_path);
@@ -677,7 +817,6 @@ fn process_sql_edges(
 
         // Use EdgeType::Test when the target node is a test, so all test
         // relationships render with consistent edge labels/styles.
-        let is_test = *file_type == "test";
         let (ref_edge, source_edge) = if is_test {
             (EdgeType::Test, EdgeType::Test)
         } else {
@@ -698,6 +837,8 @@ fn process_sql_edges(
 /// The dependencies interpreted from a Jinja value written in YAML.
 struct YamlDependencies {
     refs: Vec<(RefCall, NodeCallSite)>,
+    /// The `refs` called on every path.
+    unconditional_refs: Vec<RefCall>,
     sources: Vec<(SourceCall, NodeCallSite)>,
     reasons: Vec<NodeDependencyReason>,
     /// The YAML value itself, for reasons about the value as a whole.
@@ -732,6 +873,7 @@ fn process_exposures(gb: &mut GraphBuilder, exposures: &[(ExposureDefinition, Pa
             aliases: vec![],
             // Filled in below once its dependencies are resolved.
             dependency_analysis: DependencyAnalysis::new([]),
+            enablement: None,
         });
 
         for dep in &exposure.depends_on {
@@ -845,6 +987,35 @@ fn add_generic_test_node(
     yaml_path: &Path,
     test_def: &TestDefinition,
 ) {
+    let mut arguments = Vec::new();
+    if let TestDefinition::Complex(value) = test_def {
+        let mut strings = Vec::new();
+        collect_test_strings(test_def, value, &mut strings);
+        for text in strings {
+            // dbt evaluates a string that looks like a call to one of a few
+            // functions as an expression and renders any other string as a
+            // template; a string without Jinja renders as itself.
+            let template = if RENDERED_TEST_ARGUMENT.is_match(text) {
+                format!("{{{{ {text} }}}}")
+            } else if text.contains("{{") || text.contains("{%") {
+                text.to_string()
+            } else {
+                continue;
+            };
+            arguments.push(gb.evaluate_yaml(&template, text, &unique_id, yaml_path));
+        }
+    }
+    // dbt disables a test that references a disabled model, such as the
+    // `to` of a `relationships` test, unless under a condition that is not
+    // known.
+    if arguments
+        .iter()
+        .flat_map(|deps| &deps.unconditional_refs)
+        .any(|call| gb.disabled_target(call).is_some())
+    {
+        return;
+    }
+
     let idx = gb.add_node(NodeData {
         unique_id: unique_id.clone(),
         label,
@@ -869,27 +1040,11 @@ fn add_generic_test_node(
                 },
             },
         ]),
+        enablement: None,
     });
     gb.graph
         .add_edge(parent_idx, idx, EdgeData::direct(EdgeType::Test));
-
-    let TestDefinition::Complex(value) = test_def else {
-        return;
-    };
-    let mut strings = Vec::new();
-    collect_test_strings(test_def, value, &mut strings);
-    for text in strings {
-        // dbt evaluates a string that looks like a call to one of a few
-        // functions as an expression and renders any other string as a
-        // template; a string without Jinja renders as itself.
-        let template = if RENDERED_TEST_ARGUMENT.is_match(text) {
-            format!("{{{{ {text} }}}}")
-        } else if text.contains("{{") || text.contains("{%") {
-            text.to_string()
-        } else {
-            continue;
-        };
-        let deps = gb.evaluate_yaml(&template, text, &unique_id, yaml_path);
+    for deps in arguments {
         gb.link_yaml(idx, deps);
     }
 }
@@ -961,6 +1116,11 @@ fn process_generic_tests(gb: &mut GraphBuilder, schemas: &[(SchemaFile, PathBuf)
         // so the lookup still works without special-casing.
         for model_def in &schema.models {
             let parent_id = format!("model.{}", model_def.name);
+            // The tests of a disabled model are disabled, even where a
+            // phantom stands for it.
+            if gb.disabled_id(&parent_id).is_some() {
+                continue;
+            }
             let parent_idx = match gb.node_map.get(&parent_id) {
                 Some(&idx) => idx,
                 None => continue,
@@ -1069,6 +1229,7 @@ fn process_yaml_snapshot_nodes(
             aliases: vec![],
             // Filled in by pass 2 once its dependencies are resolved.
             dependency_analysis: DependencyAnalysis::new([]),
+            enablement: None,
         });
         yaml_registered.insert(unique_id);
     }
@@ -1112,6 +1273,9 @@ pub struct GraphBuild {
     graph: LineageGraph,
     /// Sorted and deduplicated.
     project_gaps: Vec<ProjectGap>,
+    /// The files of the models known to be disabled, which are not in the
+    /// graph, relative to the project with `/` separators, with their IDs.
+    disabled_files: BTreeMap<String, String>,
 }
 
 impl GraphBuild {
@@ -1121,7 +1285,15 @@ impl GraphBuild {
         Self {
             graph,
             project_gaps,
+            disabled_files: BTreeMap::new(),
         }
+    }
+
+    /// The files of the models known to be disabled, relative to the
+    /// project with `/` separators, with their IDs. Their models are not in
+    /// the graph.
+    pub fn disabled_files(&self) -> &BTreeMap<String, String> {
+        &self.disabled_files
     }
 
     /// A graph read from a manifest. Its dependencies are taken as they
@@ -1187,13 +1359,44 @@ pub fn build_graph_report(
     build_graph_report_with_macro_resolution(project_dir, files, vars, &resolution)
 }
 
+/// Build the SQL graph of a project with all its settings: the macro
+/// resolution and the `models:` configs of `dbt_project.yml`.
+pub fn build_project_graph_report(
+    project_dir: &Path,
+    project: &crate::parser::project::DbtProject,
+    files: &DiscoveredFiles,
+) -> Result<GraphBuild> {
+    build(
+        project_dir,
+        files,
+        &project.vars,
+        &project.macro_resolution(project_dir),
+        &project.model_configs(project_dir),
+    )
+}
+
 /// Build the SQL graph with the macro settings from
-/// [`DbtProject::macro_resolution`](crate::parser::project::DbtProject::macro_resolution).
+/// [`DbtProject::macro_resolution`](crate::parser::project::DbtProject::macro_resolution),
+/// without the `models:` configs of `dbt_project.yml`.
 pub fn build_graph_report_with_macro_resolution(
     project_dir: &Path,
     files: &DiscoveredFiles,
     vars: &HashMap<String, serde_json::Value>,
     resolution: &crate::parser::project::MacroResolution,
+) -> Result<GraphBuild> {
+    let model_configs = ModelConfigs {
+        project_name: resolution.root_namespace.clone(),
+        ..ModelConfigs::default()
+    };
+    build(project_dir, files, vars, resolution, &model_configs)
+}
+
+fn build(
+    project_dir: &Path,
+    files: &DiscoveredFiles,
+    vars: &HashMap<String, serde_json::Value>,
+    resolution: &crate::parser::project::MacroResolution,
+    model_configs: &ModelConfigs,
 ) -> Result<GraphBuild> {
     let project_name = resolution.root_namespace.as_str();
     let mut skipped = files.skipped_inputs.clone();
@@ -1275,6 +1478,7 @@ pub fn build_graph_report_with_macro_resolution(
         vars,
         &yaml_result.stem_to_versioned,
         &library,
+        model_configs,
     );
     for (unversioned_id, latest_versioned_id) in &yaml_result.version_aliases {
         gb.add_alias(unversioned_id.clone(), latest_versioned_id);
@@ -1312,10 +1516,12 @@ pub fn build_graph_report_with_macro_resolution(
         &yaml_result.saved_queries,
     );
 
-    Ok(GraphBuild::new(
+    let mut build = GraphBuild::new(
         gb.graph,
         [project_gaps(skipped, project_dir), package_gaps].concat(),
-    ))
+    );
+    build.disabled_files = gb.disabled_files;
+    Ok(build)
 }
 
 /// Turn skipped inputs into project gaps with project-relative paths.

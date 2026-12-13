@@ -286,6 +286,17 @@ pub struct ManifestConfig {
     /// Whether the seed materialization quotes its column identifiers.
     #[serde(default)]
     pub quote_columns: Option<bool>,
+    /// As written. dbt keeps a test of a disabled model in `nodes` with
+    /// `enabled: false`; a disabled model goes to `disabled` instead.
+    #[serde(default)]
+    pub enabled: Option<serde_json::Value>,
+}
+
+impl ManifestConfig {
+    /// Whether the config disables the node. A missing value does not.
+    pub fn disables(&self) -> bool {
+        self.enabled == Some(serde_json::Value::Bool(false))
+    }
 }
 
 /// The `contract` entry of a node config.
@@ -458,6 +469,13 @@ fn valid_unit_test(id: &str, value: &serde_json::Value) -> bool {
 }
 
 impl Manifest {
+    /// The node `unique_id` of `nodes`, unless its config disables it.
+    pub fn enabled_node(&self, unique_id: &str) -> Option<&ManifestNode> {
+        self.nodes
+            .get(unique_id)
+            .filter(|node| !node.config.disables())
+    }
+
     /// Unit tests with valid artifact identities, omitted from the graph.
     pub fn skipped_unit_test_count(&self) -> usize {
         self.unit_tests

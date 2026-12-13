@@ -29,6 +29,7 @@ fn add_source_nodes(
                 aliases: vec![],
                 // A source has no dependencies.
                 dependency_analysis: DependencyAnalysis::new([]),
+                enablement: None,
             });
         }
     }
@@ -41,6 +42,10 @@ pub(super) struct YamlModelMeta {
     pub(super) materialization: Option<String>,
     pub(super) tags: Vec<String>,
     pub(super) columns: Vec<String>,
+    /// The `enabled` of the model's config, as written.
+    pub(super) enabled: Option<serde_json::Value>,
+    /// The `enabled` of a version's config, by version.
+    pub(super) version_enabled: HashMap<String, serde_json::Value>,
 }
 
 /// Result of parsing YAML schema files.
@@ -131,6 +136,18 @@ pub(super) fn process_yaml_files(
             let mut meta = YamlModelMeta {
                 description: model_def.description.clone(),
                 columns: model_def.columns.iter().map(|c| c.name.clone()).collect(),
+                enabled: model_def
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.enabled.clone()),
+                version_enabled: model_def
+                    .versions
+                    .iter()
+                    .filter_map(|version| {
+                        let enabled = version.config.as_ref()?.enabled.clone()?;
+                        Some((version.v_str(), enabled))
+                    })
+                    .collect(),
                 ..Default::default()
             };
             // Merge tags from model-level and config-level

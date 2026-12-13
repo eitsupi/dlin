@@ -1120,3 +1120,67 @@ fn bare_name_warning_lists_analyses_of_every_package_in_manifest_mode() {
         output.stderr
     );
 }
+
+#[test]
+fn sql_mode_leaves_out_disabled_models_and_marks_unknown_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    std::fs::write(
+        project.join("dbt_project.yml"),
+        "name: shop\nprofile: shop\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("models/a.sql"), "select 1 as id").unwrap();
+    std::fs::write(
+        project.join("models/b.sql"),
+        r#"{{ config(enabled=false) }} select * from {{ ref('a') }}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("models/c.sql"),
+        r#"{{ config(enabled=target.name == 'prod') }} select * from {{ ref('a') }}"#,
+    )
+    .unwrap();
+
+    let output = Command::new(binary_path())
+        .args(["graph", "-o", "json", "--project-dir"])
+        .arg(project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let graph: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let nodes: Vec<&str> = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["unique_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(nodes, ["model.a", "model.c"]);
+    let c = &graph["nodes"][1];
+    assert_eq!(c["enablement"]["status"], "unknown");
+    assert_eq!(
+        c["enablement"]["reasons"][0]["type"],
+        "runtime_value_unknown"
+    );
+    assert!(graph["nodes"][0].get("enablement").is_none());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[enablement_summary] 1 node(s) may be disabled"),
+        "{stderr}"
+    );
+
+    // A changed file of a disabled model selects nothing.
+    let output = Command::new(binary_path())
+        .args(["list", "models/b.sql", "--project-dir"])
+        .arg(project)
+        .current_dir(project)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("model.b is disabled by its enabled config, skipping"),
+        "{stderr}"
+    );
+}

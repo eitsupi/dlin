@@ -618,6 +618,61 @@ fn test_build_graph_from_manifest_file() {
 }
 
 #[test]
+fn nodes_their_config_disables_are_left_out() {
+    // dbt keeps a test of a disabled model in `nodes` with `enabled: false`,
+    // and moves the model to `disabled`, where its config may still say
+    // true. A config without `enabled` is enabled.
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_path = tmp.path().join("manifest.json");
+    fs::write(
+        &manifest_path,
+        r#"{
+            "nodes": {
+                "model.proj.a": {
+                    "unique_id": "model.proj.a",
+                    "name": "a",
+                    "resource_type": "model",
+                    "depends_on": { "nodes": [] },
+                    "config": { "materialized": "view" }
+                },
+                "test.proj.not_null_a_id": {
+                    "unique_id": "test.proj.not_null_a_id",
+                    "name": "not_null_a_id",
+                    "resource_type": "test",
+                    "depends_on": { "nodes": ["model.proj.a"] },
+                    "config": { "enabled": true }
+                },
+                "test.proj.not_null_b_id": {
+                    "unique_id": "test.proj.not_null_b_id",
+                    "name": "not_null_b_id",
+                    "resource_type": "test",
+                    "depends_on": { "nodes": [] },
+                    "config": { "enabled": false }
+                }
+            },
+            "disabled": {
+                "model.proj.b": [{
+                    "unique_id": "model.proj.b",
+                    "name": "b",
+                    "resource_type": "model",
+                    "config": { "enabled": true }
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let graph = build_graph_from_manifest(&manifest_path).unwrap();
+    let mut ids: Vec<&str> = graph
+        .node_weights()
+        .map(|node| node.unique_id.as_str())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["model.proj.a", "test.proj.not_null_a_id"]);
+    assert_eq!(graph.edge_count(), 1);
+}
+
+#[test]
 fn test_build_graph_from_manifest_file_not_found() {
     let result = build_graph_from_manifest(Path::new("/nonexistent/manifest.json"));
     assert!(result.is_err());

@@ -44,7 +44,7 @@ pub(crate) fn run_graph_command(args: GraphArgs) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to determine current working directory: {}", e))?;
         let resolved_paths =
             resolve_paths_for_path_input(args.source, &project_dir, project_opt.as_ref())?;
-        input::resolve_stdin_inputs(&raw_inputs, dag, &resolved_paths, &project_dir, &cwd)?
+        input::resolve_build_inputs(&raw_inputs, &build, &resolved_paths, &project_dir, &cwd)?
     } else {
         raw_inputs
     };
@@ -229,7 +229,7 @@ pub(crate) fn run_list_command(args: ListArgs) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to determine current working directory: {}", e))?;
         let resolved_paths =
             resolve_paths_for_path_input(args.source, &project_dir, project_opt.as_ref())?;
-        input::resolve_stdin_inputs(&raw_inputs, dag, &resolved_paths, &project_dir, &cwd)?
+        input::resolve_build_inputs(&raw_inputs, &build, &resolved_paths, &project_dir, &cwd)?
     } else {
         raw_inputs
     };
@@ -457,7 +457,7 @@ pub(crate) fn run_impact_command(
             .map_err(|e| anyhow::anyhow!("failed to determine current working directory: {}", e))?;
         let resolved_paths =
             resolve_paths_for_path_input(*source, &project_dir, project_opt.as_ref())?;
-        input::resolve_stdin_inputs(&raw_inputs, dag, &resolved_paths, &project_dir, &cwd)?
+        input::resolve_build_inputs(&raw_inputs, &build, &resolved_paths, &project_dir, &cwd)?
     } else {
         raw_inputs
     };

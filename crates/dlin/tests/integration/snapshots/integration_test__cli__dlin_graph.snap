@@ -86,9 +86,11 @@ Options:
           
           By default, a command that builds the lineage graph prints at most one
           configuration warning and one dependency_analysis_summary diagnostic, which
-          counts the reasons of the whole project by type and namespace. With
-          --verbose it also prints one diagnostic per reason (with the node and the
-          call site) and per skipped input, and the info diagnostics for default
+          counts the reasons of the whole project by type and namespace, and one
+          enablement_summary diagnostic when the enabled config of some nodes is not
+          known statically. With --verbose it also prints one diagnostic per reason
+          (with the node and the call site), per node whose enabled config is not
+          known, and per skipped input, and the info diagnostics for default
           paths that do not exist. It changes no analysis. --quiet takes precedence.
 
       --no-cache
@@ -211,10 +213,10 @@ Options:
           Available fields:
             unique_id, label, node_type, file_path, description,
             materialization, tags, columns, sql_content, exposure,
-            dependency_analysis
+            dependency_analysis, enablement
           
           Default (when neither --json-fields nor --json-full is given):
-            unique_id, label, node_type, file_path
+            unique_id, label, node_type, file_path, enablement
           
           The exposure field is an object containing label, type, url, maturity,
           and owner; it is non-null only for exposure nodes and must be explicitly
@@ -224,6 +226,10 @@ Options:
           a typed reason for each part of the node's own dependencies that could
           not be analysed. It does not say whether the project as
           a whole was analysed; see `dlin impact --help`.
+          
+          enablement appears only on a node whose enabled config is not known
+          statically, such as one that depends on target: {"status": "unknown",
+          "reasons": [...]}. A node known to be disabled is not in the graph.
           
           Note: sql_content reads raw SQL files on disk in sql mode, or
           compiled_code from manifest.json in manifest mode (requires prior

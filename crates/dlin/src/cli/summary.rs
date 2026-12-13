@@ -255,10 +255,10 @@ Only the specified fields are emitted; unspecified fields are omitted.
 Available fields:
   unique_id, label, node_type, file_path, description,
   materialization, tags, columns, sql_content, exposure,
-  dependency_analysis
+  dependency_analysis, enablement
 
 Default (when neither --json-fields nor --json-full is given):
-  unique_id, label, node_type, file_path, dependency_analysis
+  unique_id, label, node_type, file_path, dependency_analysis, enablement
 
 The exposure field is an object containing label, type, url, maturity,
 and owner; it is non-null only for exposure nodes and must be explicitly
@@ -268,6 +268,10 @@ dependency_analysis has a status, complete or partial, and unresolved,
 a typed reason for each part of the node's own dependencies that could
 not be analysed. It does not say whether the project as
 a whole was analysed; see `dlin impact --help`.
+
+enablement appears only on a node whose enabled config is not known
+statically, such as one that depends on target: {\"status\": \"unknown\",
+\"reasons\": [...]}. A node known to be disabled is not in the graph.
 
 Note: sql_content reads raw SQL files on disk in sql mode, or
 compiled_code from manifest.json in manifest mode (requires prior

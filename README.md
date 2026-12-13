@@ -97,6 +97,22 @@ For model-name inputs, `manifest.json` is the only file needed in manifest mode.
 
 When these limitations matter, use `--source manifest`.
 
+### Disabled models
+
+dlin leaves out models that dbt does not build. In SQL mode it evaluates the `enabled` config of each model as dbt Fusion does. The value starts as `true`, then the `models:` configs of `dbt_project.yml` apply from the project down to the model's directories and name, then the model's YAML config and its version's, then the `config()` calls in its SQL. A deeper level can enable a model that a higher one disables. `dbt_project.yml` is rendered with the vars of `vars.yml` only, as in dbt.
+
+In SQL, a `config()` call whose `enabled` is false in Jinja (`false`, `''` or `none`) stops rendering: a later call cannot enable the model again, and the `ref()` and `source()` calls after it are not dependencies. A string such as `'false'` does not stop rendering. It sets the value, which is true only for `true` in any case. A `config()` call without `enabled` sets the value the model had before its SQL.
+
+- A disabled model is not in the graph. Its tests are left out, as are tests that always reference it, such as a `relationships` test. A test that references it only under a condition dlin cannot evaluate is kept, and the reference has a `disabled_ref` reason. A disabled model can share its name with an enabled one, as dbt allows.
+- A `ref()` that selects only a disabled model is kept as an unresolved reference with a `disabled_ref` reason. dbt fails to parse such a project, but dlin reports it so that a project being edited can still be explored. When the latest version of a model is disabled, an unversioned `ref()` selects it, not an earlier version.
+- When the config depends on a value known only at run time, such as `target`, or on a `var()` without a value or default, the model is kept with its dependencies and its JSON has `"enablement": {"status": "unknown", "reasons": [...]}`. dbt Fusion disables a model whose `var()` has no value, but dlin keeps it, since the value can be given on the command line. An `enablement_summary` warning and `dlin summary` count these nodes.
+- `env_var()` is unknown here even with a default, since another environment can set the variable. Its default still selects the dependencies, as elsewhere.
+- A macro or call that dlin does not follow, such as one from a package that is not installed or an adapter dispatch, may call `config()`. dlin assumes that it does not disable the model, but it may enable one: a model disabled before such a call is unknown, not left out, unless a later `config()` call disables it.
+- A file of a disabled model given as input is skipped with a warning.
+- Only models are evaluated. The `enabled` config of seeds, snapshots, sources, analyses and exposures is not, and an exposure that references a disabled model has a `dependency_target_missing` reason.
+
+In manifest mode, dbt has already moved disabled models out of `nodes`. dlin also leaves out a node of `nodes` whose config has `enabled: false`, such as a test of a disabled model.
+
 ## AI agent integration
 
 ### CLI approach
@@ -444,9 +460,10 @@ dlin reports where it could not analyse the model-level dependencies (`ref()`, `
 On stderr, a command that builds the graph prints, once and before any filtering:
 
 - at most one configuration warning, such as a path in `dbt_project.yml` that does not exist;
+- one `enablement_summary` when the `enabled` config of some nodes is not known (see [Disabled models](#disabled-models));
 - one `dependency_analysis_summary` when any node has reasons or any project gap remains. It counts the whole project: `partial_nodes` (as in node JSON), `not_assessed_nodes` (the partial nodes whose only reasons are `not_assessed`), reasons by type and namespace, and project gaps. It is a warning when a node is partially analysed or an input was skipped, and info when only scopes are not assessed, as in manifest mode. It is not the exploration of any impact report.
 
-`--verbose` adds one diagnostic per reason, with its node and call site, one per project gap, and the info diagnostics for default paths that do not exist. `--quiet` suppresses all of them. With `--error-format json`, these diagnostics carry a `code` and typed fields next to `level`, `what`, `why` and `hint`; read the code and the fields, not the text.
+`--verbose` adds one diagnostic per reason, with its node and call site, one per node whose `enabled` config is not known, one per project gap, and the info diagnostics for default paths that do not exist. `--quiet` suppresses all of them. With `--error-format json`, these diagnostics carry a `code` and typed fields next to `level`, `what`, `why` and `hint`; read the code and the fields, not the text.
 
 #### Using impact in CI
 
@@ -499,6 +516,7 @@ In the table, *miss* means the graph may lack a dependency, and *wrong edge* tha
 | Reason `type` | Meaning | May | Check |
 | --- | --- | --- | --- |
 | `unresolved_ref`, `unresolved_source` | The target could not be resolved in the searched paths | miss | The name, or that its file is in a searched path |
+| `disabled_ref` | A `ref()` selects only a disabled model (`target`); the edge goes to an unresolved reference | miss | The `enabled` config of the target |
 | `invalid_dependency_call` | `ref()` or `source()` with arguments that are not valid | miss | The call |
 | `generic_test_body_not_analyzed` | The body of a generic test macro is not analysed; its YAML arguments are evaluated, and may carry reasons of their own | miss | Whether the test macro reads other models |
 | `unsupported_dependency_expression`, `dependency_target_missing` | An exposure `depends_on` entry that is not supported or names nothing | miss | The entry |

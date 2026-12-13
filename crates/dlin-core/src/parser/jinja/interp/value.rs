@@ -357,11 +357,97 @@ pub(crate) struct State {
     pub(crate) out: Output,
     /// Reasons of the unknown conditions this path depends on.
     pub(crate) path: Causes,
+    pub(crate) facts: Arc<PathFacts>,
+}
+
+/// What a path has done besides its variables and output. Kept behind one
+/// pointer so that a state stays small: the interpreter's frames hold many
+/// states, and a chain of calls as deep as the limit allows must fit in
+/// the stack of a thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PathFacts {
     /// The dependencies already accepted on every way to this point of the
     /// path. Accepting one again cannot change the dependencies, whatever
     /// the conditions since.
     pub(crate) accepted: Arc<HashSet<AcceptedCall>>,
+    /// The refs called on every way to this point of the path, also in the
+    /// macros it called. Unlike `accepted`, a macro passes them back to its
+    /// caller, unless the macro was chosen under a dispatch assumption.
+    pub(crate) called: Arc<HashSet<RefCall>>,
+    /// The `enabled` config set on this path, for a model whose `config()`
+    /// calls are evaluated.
+    pub(crate) enabled: PathEnabled,
 }
+
+/// A boolean config value that may be unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigBool {
+    Known(bool),
+    Unknown(Causes),
+}
+
+impl ConfigBool {
+    fn merge(&self, other: &Self, causes: &Causes) -> Self {
+        match (self, other) {
+            (Self::Known(a), Self::Known(b)) if a == b => self.clone(),
+            (Self::Unknown(a), Self::Unknown(b)) => Self::Unknown(a.union(b)),
+            (Self::Unknown(a), _) | (_, Self::Unknown(a)) => Self::Unknown(a.union(causes)),
+            _ => Self::Unknown(causes.clone()),
+        }
+    }
+}
+
+/// The `enabled` config of one path. dbt Fusion stops rendering a model at
+/// a `config()` call whose `enabled` is false in Jinja, so a path that
+/// continues has only passed calls that did not stop it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PathEnabled {
+    /// The value the last `config()` call set, or the value before the
+    /// first one.
+    pub(crate) value: ConfigBool,
+    /// Why the path may have stopped at a call whose value is unknown.
+    pub(crate) may_stop: Option<Causes>,
+}
+
+impl Default for PathEnabled {
+    fn default() -> Self {
+        Self {
+            value: ConfigBool::Known(true),
+            may_stop: None,
+        }
+    }
+}
+
+impl PathEnabled {
+    /// The path may have set the value to true, for `causes`. Whether it
+    /// may have set false or stopped is not tracked, so that a model is
+    /// kept rather than its `enabled` left unknown.
+    pub(crate) fn may_enable(&mut self, causes: &Causes) {
+        self.value = match &self.value {
+            ConfigBool::Known(true) => return,
+            ConfigBool::Known(false) => ConfigBool::Unknown(causes.clone()),
+            ConfigBool::Unknown(existing) => ConfigBool::Unknown(existing.union(causes)),
+        };
+    }
+
+    pub(crate) fn merge(&self, other: &Self, causes: &Causes) -> Self {
+        if self == other {
+            return self.clone();
+        }
+        let may_stop = match (&self.may_stop, &other.may_stop) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a.union(causes)),
+            (None, None) => None,
+        };
+        Self {
+            value: self.value.merge(&other.value, causes),
+            may_stop,
+        }
+    }
+}
+
+/// The most macros whose closures an unknown call is taken to change.
+const MAX_CLOBBERED_MACROS: usize = 64;
 
 /// The most calls a path state tracks as accepted.
 const MAX_ACCEPTED_CALLS: usize = 256;
@@ -390,7 +476,7 @@ impl State {
             heap,
             out,
             path,
-            accepted: Arc::default(),
+            facts: Arc::default(),
         }
     }
 
@@ -399,13 +485,28 @@ impl State {
     /// the sets, so it is bounded: calls beyond the bound are not tracked
     /// and keep their conditions.
     pub(crate) fn accept_call(&mut self, call: AcceptedCall) -> bool {
-        if self.accepted.contains(&call) {
+        if self.facts.accepted.contains(&call) {
             return true;
         }
-        if self.accepted.len() < MAX_ACCEPTED_CALLS {
-            Arc::make_mut(&mut self.accepted).insert(call);
+        if self.facts.accepted.len() < MAX_ACCEPTED_CALLS {
+            Arc::make_mut(&mut self.facts_mut().accepted).insert(call);
         }
         false
+    }
+
+    /// Record that `call` was called on this path. Bounded as `accepted`.
+    pub(crate) fn record_called(&mut self, call: &RefCall) {
+        if self.facts.called.len() < MAX_ACCEPTED_CALLS && !self.facts.called.contains(call) {
+            Arc::make_mut(&mut self.facts_mut().called).insert(call.clone());
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> &PathEnabled {
+        &self.facts.enabled
+    }
+
+    pub(crate) fn facts_mut(&mut self) -> &mut PathFacts {
+        Arc::make_mut(&mut self.facts)
     }
 
     /// Move the state out, leaving an empty one. Used where a statement
@@ -435,6 +536,7 @@ impl State {
 
     pub(crate) fn same(&self, other: &State) -> bool {
         self.path == other.path
+            && self.facts.enabled == other.facts.enabled
             && self.out.same(&other.out)
             && self.scopes.len() == other.scopes.len()
             && self.scopes.iter().zip(&other.scopes).all(|(a, b)| {
@@ -453,19 +555,46 @@ impl State {
     }
 
     /// Make every container reachable from `values` unknown, because an
-    /// unknown call may have changed it.
+    /// unknown call may have changed it. A macro among them, such as the
+    /// `caller` of a call block, may be called and change what it sees.
     pub(crate) fn clobber_reachable<'a>(
         &mut self,
         values: impl IntoIterator<Item = &'a AValue>,
         causes: &Causes,
     ) {
-        let mut pending: Vec<HeapId> = values
-            .into_iter()
-            .filter_map(|value| match value {
-                AValue::Heap(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
+        let mut pending: Vec<HeapId> = Vec::new();
+        let mut macros: Vec<MacroRef> = Vec::new();
+        let push =
+            |value: &AValue, pending: &mut Vec<HeapId>, macros: &mut Vec<MacroRef>| match value {
+                AValue::Heap(id) => pending.push(*id),
+                AValue::Macro(target) => macros.push(target.clone()),
+                _ => {}
+            };
+        for value in values {
+            push(value, &mut pending, &mut macros);
+        }
+        let mut seen_macros = 0;
+        while let Some(target) = macros.get(seen_macros).cloned() {
+            seen_macros += 1;
+            if seen_macros > MAX_CLOBBERED_MACROS {
+                break;
+            }
+            match &target.closure {
+                Closure::Project => {}
+                Closure::TemplateRoot => {
+                    for name in &target.def.names {
+                        if let Some(value) = self.scopes.first().and_then(|scope| scope.get(name)) {
+                            push(value, &mut pending, &mut macros);
+                        }
+                    }
+                }
+                Closure::Captured(scope) => {
+                    for value in scope.values() {
+                        push(value, &mut pending, &mut macros);
+                    }
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
@@ -592,10 +721,10 @@ fn merge_heap_obj(a: &HeapObj, b: &HeapObj, causes: &Causes) -> HeapObj {
 
 /// The calls in both sets. Shares the smaller set when it is the result,
 /// as when only one path accepted more calls.
-fn accepted_on_both(
-    a: &Arc<HashSet<AcceptedCall>>,
-    b: &Arc<HashSet<AcceptedCall>>,
-) -> Arc<HashSet<AcceptedCall>> {
+pub(crate) fn accepted_on_both<T: Eq + std::hash::Hash + Clone>(
+    a: &Arc<HashSet<T>>,
+    b: &Arc<HashSet<T>>,
+) -> Arc<HashSet<T>> {
     let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     if Arc::ptr_eq(small, large) || small.iter().all(|call| large.contains(call)) {
         return small.clone();
@@ -648,12 +777,20 @@ impl Split<'_> {
 /// Merge two states of the same frame reached on paths that split at `split`.
 pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State {
     // Only what both paths accepted is accepted after them.
-    let accepted = accepted_on_both(&a.accepted, &b.accepted);
+    let causes = split.causes(&a.path, &b.path);
+    let facts = if Arc::ptr_eq(&a.facts, &b.facts) {
+        a.facts.clone()
+    } else {
+        Arc::new(PathFacts {
+            accepted: accepted_on_both(&a.facts.accepted, &b.facts.accepted),
+            called: accepted_on_both(&a.facts.called, &b.facts.called),
+            enabled: a.facts.enabled.merge(&b.facts.enabled, &causes),
+        })
+    };
     if a.same(&b) {
-        return State { accepted, ..a };
+        return State { facts, ..a };
     }
     let common = a.path.intersection(&b.path);
-    let causes = split.causes(&a.path, &b.path);
     let scopes = a
         .scopes
         .iter()
@@ -705,7 +842,7 @@ pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State 
         heap,
         out,
         path: common,
-        accepted,
+        facts,
     }
 }
 

@@ -236,6 +236,7 @@ mod tests {
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::ManifestDependencies,
             ),
+            enablement: None,
         });
         ManifestAnalysis::new(
             graph,

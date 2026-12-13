@@ -20,10 +20,18 @@ use crate::graph::dependency::{
     ConfigDiagnostic, ConfigDiagnosticLevel, DependencyFunction, DependencyReason,
     NodeDependencyReason, PackageMacroFailure, ProjectGap, ProjectScope, SettingPath,
 };
-use crate::graph::types::{LineageGraph, NodeType};
+use crate::graph::types::{Enablement, LineageGraph, NodeType};
 
 /// The code of the summary diagnostic.
 pub const SUMMARY_CODE: &str = "dependency_analysis_summary";
+
+/// The code of the diagnostic counting the nodes whose `enabled` config is
+/// not known.
+pub const ENABLEMENT_SUMMARY_CODE: &str = "enablement_summary";
+
+/// The code of the diagnostic about one node whose `enabled` config is not
+/// known.
+pub const ENABLEMENT_UNKNOWN_CODE: &str = "enablement_unknown";
 
 /// The number of namespaces named per reason type in the text summary.
 const LISTED_NAMESPACES: usize = 5;
@@ -95,6 +103,9 @@ impl Diagnostic {
 pub struct DependencyDiagnostics {
     /// Node reasons with their owning node, phantom nodes left out.
     reasons: Vec<(String, NodeDependencyReason)>,
+    /// The nodes whose `enabled` config is not known, with what it
+    /// depends on.
+    enablement: Vec<(String, Vec<NodeDependencyReason>)>,
     project_gaps: Vec<ProjectGap>,
     config: Vec<ConfigDiagnostic>,
     /// The project directory as shown to the user, for configuration
@@ -125,6 +136,17 @@ impl DependencyDiagnostics {
             .collect();
         reasons.sort();
         reasons.dedup();
+        let mut enablement: Vec<_> = graph
+            .node_weights()
+            .filter_map(|node| {
+                node.enablement
+                    .as_ref()
+                    .map(|Enablement::Unknown { reasons }| {
+                        (node.unique_id.clone(), reasons.clone())
+                    })
+            })
+            .collect();
+        enablement.sort();
         let mut project_gaps = project_gaps.to_vec();
         project_gaps.sort();
         project_gaps.dedup();
@@ -133,6 +155,7 @@ impl DependencyDiagnostics {
         config.dedup();
         Self {
             reasons,
+            enablement,
             project_gaps,
             config,
             project_dir,
@@ -149,6 +172,7 @@ impl DependencyDiagnostics {
             .map(|diagnostic| self.config_diagnostic(diagnostic))
             .collect();
         out.extend(self.summary());
+        out.extend(self.enablement_summary());
         out.extend(
             self.project_gaps
                 .iter()
@@ -167,10 +191,16 @@ impl DependencyDiagnostics {
             .map(|diagnostic| self.config_diagnostic(diagnostic))
             .collect();
         out.extend(self.summary());
+        out.extend(self.enablement_summary());
         out.extend(
             self.reasons
                 .iter()
                 .map(|(unique_id, reason)| reason_diagnostic(unique_id, reason)),
+        );
+        out.extend(
+            self.enablement
+                .iter()
+                .map(|(unique_id, reasons)| enablement_diagnostic(unique_id, reasons)),
         );
         out.extend(self.project_gaps.iter().map(gap_diagnostic));
         out
@@ -301,6 +331,40 @@ impl DependencyDiagnostics {
         })
     }
 
+    /// The number of nodes whose `enabled` config is not known, or `None`
+    /// when there is none.
+    pub fn enablement_summary(&self) -> Option<Diagnostic> {
+        if self.enablement.is_empty() {
+            return None;
+        }
+        let mut reason_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for reason in self.enablement.iter().flat_map(|(_, reasons)| reasons) {
+            *reason_counts.entry(reason.code()).or_default() += 1;
+        }
+        let mut fields = Map::new();
+        fields.insert("unknown_nodes".into(), self.enablement.len().into());
+        fields.insert("reason_counts".into(), json!(reason_counts));
+        Some(Diagnostic {
+            level: Level::Warning,
+            code: ENABLEMENT_SUMMARY_CODE,
+            what: format!(
+                "{} node(s) may be disabled: their enabled config depends on values \
+                 not known statically",
+                self.enablement.len()
+            ),
+            why: Some(format!(
+                "reasons: {}; the nodes are kept in the graph with their dependencies",
+                reason_counts
+                    .iter()
+                    .map(|(code, count)| format!("{code} {count}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            hint: Some("run with --verbose to list each node".to_string()),
+            fields,
+        })
+    }
+
     fn config_diagnostic(&self, diagnostic: &ConfigDiagnostic) -> Diagnostic {
         let level = match diagnostic.level() {
             ConfigDiagnosticLevel::Warning => Level::Warning,
@@ -426,6 +490,19 @@ fn quoted(value: &Option<String>) -> String {
     }
 }
 
+/// A `ref()` call as written.
+fn ref_call(name: &str, package: &Option<String>, version: &Option<String>) -> String {
+    let mut call = match package {
+        Some(package) => format!("ref('{package}', '{name}'"),
+        None => format!("ref('{name}'"),
+    };
+    if let Some(version) = version {
+        call.push_str(&format!(", v={version}"));
+    }
+    call.push(')');
+    call
+}
+
 /// What a reason says, why it matters, and how to check it.
 fn describe(reason: &NodeDependencyReason) -> (String, &'static str, &'static str) {
     const MAY_OMIT: &str = "a dependency of this node may be missing from the graph";
@@ -438,21 +515,28 @@ fn describe(reason: &NodeDependencyReason) -> (String, &'static str, &'static st
             package,
             version,
             ..
-        } => {
-            let mut call = match package {
-                Some(package) => format!("ref('{package}', '{name}'"),
-                None => format!("ref('{name}'"),
-            };
-            if let Some(version) = version {
-                call.push_str(&format!(", v={version}"));
-            }
-            call.push(')');
-            (
-                format!("{call} does not match any node"),
-                MAY_OMIT,
-                "check the name, or that the file defining it is in a searched path",
-            )
-        }
+        } => (
+            format!(
+                "{} does not match any node",
+                ref_call(name, package, version)
+            ),
+            MAY_OMIT,
+            "check the name, or that the file defining it is in a searched path",
+        ),
+        R::DisabledRef {
+            name,
+            package,
+            version,
+            target,
+            ..
+        } => (
+            format!(
+                "{} selects {target}, which is disabled",
+                ref_call(name, package, version)
+            ),
+            "dbt does not build the target, and fails to parse a project with this reference",
+            "check the enabled config of the target, or remove the reference",
+        ),
         R::UnresolvedSource { source, table, .. } => (
             format!("source('{source}', '{table}') is not declared"),
             MAY_OMIT,
@@ -678,6 +762,37 @@ fn reason_diagnostic(unique_id: &str, reason: &NodeDependencyReason) -> Diagnost
         what,
         why: Some(why.to_string()),
         hint: (!hint.is_empty()).then(|| hint.to_string()),
+        fields,
+    }
+}
+
+fn enablement_diagnostic(unique_id: &str, reasons: &[NodeDependencyReason]) -> Diagnostic {
+    let mut fields = Map::new();
+    fields.insert("unique_id".into(), unique_id.into());
+    fields.insert(
+        "reasons".into(),
+        serde_json::to_value(reasons).expect("reasons serialise"),
+    );
+    let depends_on: Vec<String> = reasons
+        .iter()
+        .map(|reason| match reason.at().and_then(|at| at.expr.as_ref()) {
+            Some(expr) => format!("`{expr}` ({})", reason.code()),
+            None => reason.code().to_string(),
+        })
+        .collect();
+    Diagnostic {
+        level: Level::Warning,
+        code: ENABLEMENT_UNKNOWN_CODE,
+        what: format!("{unique_id}: whether dbt builds it is not known"),
+        why: Some(format!(
+            "its enabled config depends on {}",
+            if depends_on.is_empty() {
+                "a template that was not rendered".to_string()
+            } else {
+                depends_on.join("; ")
+            }
+        )),
+        hint: Some("the node is kept in the graph with its dependencies".to_string()),
         fields,
     }
 }

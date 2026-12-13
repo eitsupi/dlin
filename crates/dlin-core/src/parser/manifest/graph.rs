@@ -214,6 +214,7 @@ fn add_source_nodes(
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::ManifestDependencies,
             ),
+            enablement: None,
         });
         // Dependencies in manifests use canonical original IDs.
         index_node(node_map, orig_id, idx);
@@ -233,6 +234,11 @@ fn add_regular_nodes(
             // models in a graph.
             continue;
         };
+        // dbt does not build a node its config disables, such as a test of
+        // a disabled model.
+        if node.config.disables() {
+            continue;
+        }
         let identity = ManifestGraphIdentity::from_resource(orig_id, &node.resource_type);
 
         let idx = graph.add_node(NodeData {
@@ -257,6 +263,7 @@ fn add_regular_nodes(
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::ManifestDependencies,
             ),
+            enablement: None,
         });
         index_node(node_map, orig_id, idx);
     }
@@ -293,6 +300,7 @@ fn add_exposure_nodes(
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::ManifestDependencies,
             ),
+            enablement: None,
         });
         index_node(node_map, orig_id, idx);
     }
@@ -455,6 +463,7 @@ fn add_semantic_layer_nodes<T: HasSemanticLayerFields>(
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::ManifestDependencies,
             ),
+            enablement: None,
         });
         index_node(node_map, orig_id, idx);
     }

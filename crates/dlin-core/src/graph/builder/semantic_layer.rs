@@ -39,6 +39,7 @@ pub(super) fn process_semantic_layer(
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::SemanticDependencies,
             ),
+            enablement: None,
         });
     }
 
@@ -116,6 +117,7 @@ pub(super) fn process_semantic_layer(
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::SemanticDependencies,
             ),
+            enablement: None,
         });
     }
 
@@ -173,6 +175,7 @@ pub(super) fn process_semantic_layer(
                     dependency_analysis: DependencyAnalysis::not_assessed(
                         NotAssessedScope::SemanticDependencies,
                     ),
+                    enablement: None,
                 })
             };
             gb.graph
@@ -200,6 +203,7 @@ pub(super) fn process_semantic_layer(
             dependency_analysis: DependencyAnalysis::not_assessed(
                 NotAssessedScope::SemanticDependencies,
             ),
+            enablement: None,
         });
         if let Some(qp) = &sq.query_params {
             for metric_name in &qp.metrics {
@@ -226,6 +230,7 @@ pub(super) fn process_semantic_layer(
                         dependency_analysis: DependencyAnalysis::not_assessed(
                             NotAssessedScope::SemanticDependencies,
                         ),
+                        enablement: None,
                     })
                 };
                 gb.graph

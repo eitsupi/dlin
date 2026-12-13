@@ -22,10 +22,13 @@ pub const GRAPH_NODE_FIELDS: &[&str] = &[
     "sql_content",
     "exposure",
     "dependency_analysis",
+    "enablement",
 ];
 
 /// Default node fields when neither --json-fields nor --json-full is specified.
-pub const GRAPH_DEFAULT_FIELDS: &[&str] = &["unique_id", "label", "node_type", "file_path"];
+/// `enablement` appears only on a node whose `enabled` config is unknown.
+pub const GRAPH_DEFAULT_FIELDS: &[&str] =
+    &["unique_id", "label", "node_type", "file_path", "enablement"];
 
 /// Resolve which fields to emit, and validate field names.
 /// Returns `Err` with a message listing available fields if any name is unknown.
@@ -146,6 +149,14 @@ pub fn build_node_value(
             "dependency_analysis".into(),
             serde_json::to_value(&node.dependency_analysis)
                 .expect("a dependency analysis serialises to JSON"),
+        );
+    }
+    if fields.contains("enablement")
+        && let Some(enablement) = &node.enablement
+    {
+        map.insert(
+            "enablement".into(),
+            serde_json::to_value(enablement).expect("an enablement serialises to JSON"),
         );
     }
     if fields.contains("sql_content") {
@@ -322,6 +333,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
         let output = render_to_string(&graph);
         let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -462,6 +474,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
         let output = render_to_string(&graph);
         insta::assert_snapshot!(output);
@@ -482,6 +495,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
         graph.add_node(make_node(
             "source.raw.orders",
@@ -535,6 +549,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
         let output = render_to_string(&graph);
         let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -591,6 +606,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
         let fields = resolve_graph_fields(None, false).unwrap();
         let mut buf = Vec::new();
@@ -626,6 +642,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
         let fields =
             resolve_graph_fields(Some(&["unique_id".into(), "description".into()]), false).unwrap();
@@ -657,6 +674,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
         let fields = resolve_graph_fields(None, true).unwrap();
         let mut buf = Vec::new();
@@ -703,6 +721,7 @@ mod tests {
             }),
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
 
         let fields = resolve_graph_fields(None, true).unwrap();

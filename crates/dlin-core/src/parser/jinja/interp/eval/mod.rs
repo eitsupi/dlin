@@ -7,7 +7,7 @@
 //! only when such a value selects a dependency. It is not a reimplementation
 //! of dbt.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexSet;
@@ -17,8 +17,9 @@ use super::ir::{Arg, BinOp, Call, Expr, ExprKind, SourceId, Span, Stmt, Target, 
 use super::known;
 use super::library::MacroLibrary;
 use super::value::{
-    AValue, AcceptedCall, Builtin, Causes, Closure, ContextObject, Heap, HeapId, HeapObj, MacroRef,
-    Output, Reason, Scope, Split, State, merge_states, merge_states_split, merge_value,
+    AValue, AcceptedCall, Builtin, Causes, Closure, ConfigBool, ContextObject, Heap, HeapId,
+    HeapObj, MacroRef, Output, PathEnabled, Reason, Scope, Split, State, accepted_on_both,
+    merge_states, merge_states_split, merge_value,
 };
 use crate::graph::dependency::{
     AnalysisLimit, DependencyFunction, DependencyReason, ExtractionSite, RuntimeValueSource,
@@ -99,6 +100,8 @@ pub(crate) struct Recorder {
     pub(crate) decisions: IndexSet<Decision>,
     /// Whether `materialized` was set to a value that is not known.
     pub(crate) materialized_unknown: bool,
+    /// The conditions of the paths a `config()` call stopped, when one did.
+    pub(crate) enabled_stops: Option<Causes>,
 }
 
 impl Recorder {
@@ -117,6 +120,14 @@ impl Recorder {
     fn add_causes(&mut self, causes: &Causes) {
         self.reasons.extend(causes.iter().cloned());
     }
+}
+
+/// The paths that reach the end of a template.
+pub(crate) struct TemplateEnd {
+    /// Their `enabled` config.
+    pub(crate) enabled: PathEnabled,
+    /// The refs called on every one of them.
+    pub(crate) called: Arc<HashSet<RefCall>>,
 }
 
 /// The exits of a block of statements.
@@ -230,6 +241,21 @@ pub(crate) struct Interp<'a> {
     pub(crate) rec: Recorder,
     /// Whether `config()` may still set values (only on the first pass).
     pub(crate) record_config: bool,
+    /// The model's `enabled` before its SQL is rendered, when the `enabled`
+    /// of its `config()` calls is evaluated.
+    pub(crate) enabled_base: Option<ConfigBool>,
+    /// Whether `env_var()` takes its default. Otherwise a variable is
+    /// unknown even with a default, for judging what holds in every
+    /// environment.
+    pub(crate) env_defaults: bool,
+    /// Whether `env_var()` took a default, so that the rendering may
+    /// differ in another environment.
+    pub(crate) env_default_used: bool,
+    /// Whether a `config()` call whose `enabled` is false continues
+    /// rendering, for finding the dependencies after it.
+    pub(crate) ignore_stops: bool,
+    /// Whether a `config()` call stopped rendering on any pass.
+    pub(crate) stopped: bool,
 }
 
 impl<'a> Interp<'a> {
@@ -259,6 +285,49 @@ impl<'a> Interp<'a> {
             root_scopes: Vec::new(),
             rec: Recorder::default(),
             record_config: true,
+            enabled_base: None,
+            env_defaults: true,
+            env_default_used: false,
+            ignore_stops: false,
+            stopped: false,
+        }
+    }
+
+    /// Evaluate a template for its value: the value of its expression when
+    /// `single`, a template that is one `{{ expression }}`, or else the
+    /// string it renders. `Err(None)` when it does not render.
+    pub(crate) fn evaluate_value(
+        &mut self,
+        body: &'a [Stmt],
+        single: bool,
+    ) -> Result<Value, Option<Causes>> {
+        let mut state = State::new(
+            vec![Scope::new()],
+            Heap::default(),
+            Output::Known(String::new()),
+            Causes::default(),
+        );
+        let span = Span::default_for_template();
+        let value = match body {
+            [Stmt::Emit(expr)] if single => self.eval(&mut state, expr),
+            _ => self
+                .exec_block(state.take(), body)
+                .and_then(|flow| match flow.normal {
+                    Some(end) => {
+                        state = end;
+                        let out = std::mem::replace(&mut state.out, Output::Discard);
+                        Ok(match out {
+                            // A rendered string is data, not markup.
+                            Output::Known(text) => AValue::Known(Value::from(text)),
+                            out => out.into_value(),
+                        })
+                    }
+                    None => Err(Signal::Abort),
+                }),
+        };
+        match value {
+            Ok(value) => self.freeze(&state, &value, span).map_err(Some),
+            Err(_) => Err(None),
         }
     }
 
@@ -334,6 +403,19 @@ impl<'a> Interp<'a> {
     fn record_used(&mut self, st: &State, causes: &Causes) {
         self.rec.add_causes(causes);
         self.rec.add_causes(&st.path);
+    }
+
+    /// Code the analysis did not follow may have called `config()`. A
+    /// model is not left out for a value such code may have changed: a
+    /// false `enabled` becomes unknown. Assuming that it does not disable
+    /// the model keeps the `enabled` of most models known, since such code
+    /// is common (macros of packages not installed, adapter dispatch) and
+    /// rarely calls `config()`. Only a model's `enabled` is evaluated.
+    fn may_set_enabled(&self, st: &mut State, causes: &Causes) {
+        // A true value stays, so a shared state is not copied for it.
+        if self.enabled_base.is_some() && st.enabled().value != ConfigBool::Known(true) {
+            st.facts_mut().enabled.may_enable(causes);
+        }
     }
 
     fn tick(&mut self, span: Option<Span>) -> Ev<()> {

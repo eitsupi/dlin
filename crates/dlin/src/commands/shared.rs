@@ -229,12 +229,7 @@ fn build_dag_quietly(
             let files = parser::discovery::discover_files(&paths)?;
             let config_diagnostics =
                 parser::discovery::config_diagnostics(&paths, &files, project_dir, &project.name);
-            let build = graph::builder::build_graph_report_with_macro_resolution(
-                project_dir,
-                &files,
-                &project.vars,
-                &project.macro_resolution(project_dir),
-            )?;
+            let build = graph::builder::build_project_graph_report(project_dir, &project, &files)?;
             Ok(DagBuild {
                 build,
                 project: Some(project),

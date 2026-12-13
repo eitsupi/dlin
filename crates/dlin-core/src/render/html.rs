@@ -304,6 +304,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
 
         let json = build_html_json(&graph);

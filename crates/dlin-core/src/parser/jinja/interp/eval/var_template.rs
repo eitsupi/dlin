@@ -16,7 +16,7 @@ pub(super) struct VarFrame {
 impl Interp<'_> {
     pub(super) fn render_var_template(
         &mut self,
-        caller: &State,
+        caller: &mut State,
         name: String,
         text: &str,
         configured: bool,
@@ -56,7 +56,7 @@ impl Interp<'_> {
         result
     }
 
-    fn eval_var_template(&mut self, caller: &State, text: &str, recursive: bool) -> Ev<AValue> {
+    fn eval_var_template(&mut self, caller: &mut State, text: &str, recursive: bool) -> Ev<AValue> {
         let span = self.current.expect("var template has a current span");
         let reason = if recursive {
             DependencyReason::CyclicVarTemplate {
@@ -80,7 +80,7 @@ impl Interp<'_> {
                         Output::Known(String::new()),
                         caller.path.clone(),
                     );
-                    frame.accepted = caller.accepted.clone();
+                    frame.facts = caller.facts.clone();
                     self.depth += 1;
                     self.var_template_tokens += token_count;
                     let result = self.exec_block(frame, &template.body);
@@ -92,6 +92,13 @@ impl Interp<'_> {
                             at: self.site(self.current.unwrap_or(span)),
                         }
                     } else if let Some(state) = flow.normal {
+                        // The rendering runs in the model's context, so
+                        // its `config()` calls apply to the model.
+                        if !Arc::ptr_eq(&caller.facts, &state.facts) {
+                            let facts = caller.facts_mut();
+                            facts.called = state.facts.called.clone();
+                            facts.enabled = state.facts.enabled.clone();
+                        }
                         return Ok(match state.out {
                             Output::Known(text) => AValue::Known(Value::from(text)),
                             output => output.into_value(),
@@ -116,6 +123,8 @@ impl Interp<'_> {
         };
         let causes = Causes::one(reason);
         self.record_used(caller, &causes);
+        // The rendering not followed may call `config()`.
+        self.may_set_enabled(caller, &causes);
         Ok(AValue::Unknown(causes))
     }
 }

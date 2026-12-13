@@ -1,7 +1,7 @@
 use petgraph::stable_graph::StableDiGraph;
 use serde::{Deserialize, Serialize};
 
-use super::dependency::DependencyAnalysis;
+use super::dependency::{DependencyAnalysis, NodeDependencyReason};
 use std::path::PathBuf;
 
 /// The lineage DAG type
@@ -134,6 +134,20 @@ pub struct NodeData {
     /// Every node states it: a node whose dependencies were not analysed
     /// carries a `not_assessed` reason rather than an empty analysis.
     pub dependency_analysis: DependencyAnalysis,
+    /// Set when whether dbt builds the node depends on values that are not
+    /// known statically, such as `target` or a var without a value. A node
+    /// known to be disabled is not in the graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enablement: Option<Enablement>,
+}
+
+/// Whether dbt builds a node, when its `enabled` config is not known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Enablement {
+    /// The config may enable or disable the node. `reasons` name the values
+    /// it depends on.
+    Unknown { reasons: Vec<NodeDependencyReason> },
 }
 
 impl NodeData {
@@ -244,6 +258,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         };
         assert_eq!(node.display_name(), "orders");
     }
@@ -262,6 +277,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         };
         assert_eq!(node.display_name(), "src:raw.orders");
     }
@@ -288,6 +304,7 @@ mod tests {
                 exposure: None,
                 aliases: vec![],
                 dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+                enablement: None,
             };
             assert_eq!(node.display_name(), expected, "Failed for {:?}", nt);
         }

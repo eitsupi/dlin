@@ -44,6 +44,7 @@ fn make_node(
         exposure: None,
         aliases: vec![],
         dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+        enablement: None,
     }
 }
 

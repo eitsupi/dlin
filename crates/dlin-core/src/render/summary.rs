@@ -10,6 +10,8 @@ pub struct SummaryReport {
     pub project_name: String,
     pub source_mode: String,
     pub node_counts: NodeCounts,
+    /// The nodes whose `enabled` config is not known statically.
+    pub enablement_unknown: usize,
     pub edge_count: usize,
     pub vars_count: usize,
     pub manifest_status: Option<ManifestStatus>,
@@ -83,6 +85,14 @@ impl ManifestStatus {
             "partially_verified"
         }
     }
+}
+
+/// Count the nodes whose `enabled` config is not known statically.
+pub fn count_enablement_unknown(graph: &LineageGraph) -> usize {
+    graph
+        .node_weights()
+        .filter(|node| node.enablement.is_some())
+        .count()
 }
 
 /// Count nodes by type from a lineage graph.
@@ -192,6 +202,13 @@ pub fn render_summary_text<W: Write>(report: &SummaryReport, w: &mut W) -> io::R
         writeln!(w, "  {:<12} {}", "phantom", report.node_counts.phantom)?;
     }
     writeln!(w, "  {:<12} {}", "total", report.node_counts.total)?;
+    if report.enablement_unknown > 0 {
+        writeln!(
+            w,
+            "  of which {} may be disabled (enabled config not known statically)",
+            report.enablement_unknown
+        )?;
+    }
 
     writeln!(w, "Edges:         {}", report.edge_count)?;
 
@@ -270,6 +287,7 @@ mod tests {
                 phantom: 0,
                 total: 12,
             },
+            enablement_unknown: 0,
             edge_count: 10,
             vars_count: 2,
             manifest_status: None,

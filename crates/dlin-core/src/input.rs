@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 
 use path_slash::PathExt as _;
 
 use crate::error::DbtLineageError;
+use crate::graph::builder::GraphBuild;
 use crate::graph::types::LineageGraph;
 use crate::parser::project::{ResolvedPaths, is_sql_file};
 use crate::parser::yaml_schema;
@@ -340,6 +342,43 @@ pub fn resolve_stdin_inputs(
     project_dir: &Path,
     cwd: &Path,
 ) -> anyhow::Result<Vec<String>> {
+    resolve_inputs(
+        lines,
+        graph,
+        &BTreeMap::new(),
+        resolved_paths,
+        project_dir,
+        cwd,
+    )
+}
+
+/// Like [`resolve_stdin_inputs`], for the graph of a build: a file of a
+/// model the build found disabled is skipped with that reason.
+pub fn resolve_build_inputs(
+    lines: &[String],
+    build: &GraphBuild,
+    resolved_paths: &ResolvedPaths,
+    project_dir: &Path,
+    cwd: &Path,
+) -> anyhow::Result<Vec<String>> {
+    resolve_inputs(
+        lines,
+        build.graph(),
+        build.disabled_files(),
+        resolved_paths,
+        project_dir,
+        cwd,
+    )
+}
+
+fn resolve_inputs(
+    lines: &[String],
+    graph: &LineageGraph,
+    disabled_files: &BTreeMap<String, String>,
+    resolved_paths: &ResolvedPaths,
+    project_dir: &Path,
+    cwd: &Path,
+) -> anyhow::Result<Vec<String>> {
     let mut seen = std::collections::HashSet::new();
     let mut names = Vec::new();
 
@@ -350,6 +389,16 @@ pub fn resolve_stdin_inputs(
                     if seen.insert(id.clone()) {
                         names.push(id);
                     }
+                } else if let Some(id) = normalize_path(&abs_path)
+                    .strip_prefix(normalize_path(project_dir))
+                    .ok()
+                    .and_then(|relative| disabled_files.get(relative.to_slash_lossy().as_ref()))
+                {
+                    crate::warn!(
+                        "{} is disabled by its enabled config, skipping {}.",
+                        id,
+                        abs_path.display()
+                    );
                 } else {
                     crate::warn!("no node found for file {}, skipping.", abs_path.display());
                 }
@@ -427,6 +476,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         }
     }
 
