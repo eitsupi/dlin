@@ -89,10 +89,10 @@ struct GraphBuilder<'a> {
     /// Unversioned model IDs whose latest version is disabled, with that
     /// version's ID. dbt does not fall back to an earlier version.
     disabled_aliases: HashMap<String, String>,
-    /// The files of the models known to be disabled, relative to the
-    /// project, with their unique_id. A disabled file can share its ID with
-    /// an enabled one, which dbt allows.
-    disabled_files: BTreeMap<PathBuf, String>,
+    /// The files of the models known to be disabled, as
+    /// [`Self::display_path`] gives them, with their unique_id. A disabled
+    /// file can share its ID with an enabled one, which dbt allows.
+    disabled_files: BTreeMap<String, String>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -579,7 +579,7 @@ fn process_model_files(
         let enablement = match enabled {
             Some(SqlEnabled::Disabled) => {
                 gb.disabled_files
-                    .insert(relative_path.clone(), unique_id.clone());
+                    .insert(gb.display_path(&me.sql_path), unique_id.clone());
                 gb.disabled.entry(unique_id).or_insert(relative_path);
                 continue;
             }
@@ -754,10 +754,7 @@ fn process_sql_edges(
         };
         let is_test = *file_type == "test";
         // A disabled model has no node, though a phantom may stand for it.
-        if (*file_type == "model"
-            && gb
-                .disabled_files
-                .contains_key(sql_path.strip_prefix(project_dir).unwrap_or(sql_path)))
+        if (*file_type == "model" && gb.disabled_files.contains_key(&gb.display_path(sql_path)))
             || (!is_test && !gb.node_map.contains_key(lookup_id))
         {
             continue;
@@ -1523,11 +1520,7 @@ fn build(
         gb.graph,
         [project_gaps(skipped, project_dir), package_gaps].concat(),
     );
-    build.disabled_files = gb
-        .disabled_files
-        .into_iter()
-        .map(|(path, unique_id)| (path.to_slash_lossy().into_owned(), unique_id))
-        .collect();
+    build.disabled_files = gb.disabled_files;
     Ok(build)
 }
 
