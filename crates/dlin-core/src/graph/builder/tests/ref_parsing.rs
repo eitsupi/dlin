@@ -16,6 +16,7 @@ fn test_resolve_ref_model() {
         exposure: None,
         aliases: vec![],
         dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+        enablement: None,
     });
     node_map.insert("model.orders".to_string(), idx);
 
@@ -38,6 +39,7 @@ fn test_resolve_ref_seed() {
         exposure: None,
         aliases: vec![],
         dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+        enablement: None,
     });
     node_map.insert("seed.countries".to_string(), idx);
 
@@ -60,6 +62,7 @@ fn test_resolve_ref_snapshot() {
         exposure: None,
         aliases: vec![],
         dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+        enablement: None,
     });
     node_map.insert("snapshot.snap_orders".to_string(), idx);
 

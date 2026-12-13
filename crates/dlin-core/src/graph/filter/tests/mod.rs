@@ -21,6 +21,7 @@ fn make_node(
         exposure: None,
         aliases: vec![],
         dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+        enablement: None,
     }
 }
 
@@ -129,6 +130,7 @@ fn make_node_with_desc(unique_id: &str, label: &str, description: Option<&str>) 
         exposure: None,
         aliases: vec![],
         dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+        enablement: None,
     }
 }
 

@@ -44,9 +44,11 @@ Options:
           
           By default, a command that builds the lineage graph prints at most one
           configuration warning and one dependency_analysis_summary diagnostic, which
-          counts the reasons of the whole project by type and namespace. With
-          --verbose it also prints one diagnostic per reason (with the node and the
-          call site) and per skipped input, and the info diagnostics for default
+          counts the reasons of the whole project by type and namespace, and one
+          enablement_summary diagnostic when the enabled config of some nodes is not
+          known statically. With --verbose it also prints one diagnostic per reason
+          (with the node and the call site), per node whose enabled config is not
+          known, and per skipped input, and the info diagnostics for default
           paths that do not exist. It changes no analysis. --quiet takes precedence.
 
       --dialect <DIALECT>

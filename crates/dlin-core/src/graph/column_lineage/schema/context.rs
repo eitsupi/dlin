@@ -250,7 +250,7 @@ impl<'a> SchemaContext<'a> {
             let Some(evidence) = knowledge.adopted_evidence() else {
                 continue;
             };
-            if let Some(dep_node) = manifest.nodes.get(dep_id) {
+            if let Some(dep_node) = manifest.enabled_node(dep_id) {
                 has_entries |= register_model_relation(
                     &mut catalog,
                     dep_node.relation_name.as_deref(),
@@ -289,7 +289,7 @@ impl<'a> SchemaContext<'a> {
             return None;
         }
         let manifest = self.manifest;
-        if let Some(node) = manifest.nodes.get(id)
+        if let Some(node) = manifest.enabled_node(id)
             && node.resource_type == "seed"
             && node.columns.is_empty()
             && let Some(file) = self.seeds.and_then(|seeds| seeds.get(id))
@@ -303,7 +303,7 @@ impl<'a> SchemaContext<'a> {
             let knowledge = Arc::new(NodeSchemaKnowledge::for_seed_file(evidence));
             self.memo.insert(id.to_owned(), Arc::clone(&knowledge));
             Some(knowledge)
-        } else if let Some(node) = manifest.nodes.get(id) {
+        } else if let Some(node) = manifest.enabled_node(id) {
             self.visiting.push(id.to_owned());
             let mut affected = false;
             let knowledge = Arc::new(self.model_knowledge(id, node, &mut affected));

@@ -70,7 +70,7 @@ pub(crate) fn run_column_lineage_command(
         let manifest_model_names: std::collections::HashSet<&str> = manifest
             .nodes
             .values()
-            .filter(|n| n.resource_type == "model")
+            .filter(|n| n.resource_type == "model" && !n.config.disables())
             .map(|n| n.name.as_str())
             .collect();
         let mut models = Vec::new();
@@ -80,7 +80,7 @@ pub(crate) fn run_column_lineage_command(
                 || manifest
                     .nodes
                     .get(&name)
-                    .is_some_and(|node| node.resource_type == "model")
+                    .is_some_and(|node| node.resource_type == "model" && !node.config.disables())
                 || manifest_model_names.contains(name.as_str())
                 || resolved.is_none()
             {

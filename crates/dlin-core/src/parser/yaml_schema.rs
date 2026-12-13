@@ -133,6 +133,9 @@ pub struct VersionSpec {
     /// SQL file stem override (defaults to `{model_name}_v{v}`)
     #[serde(default)]
     pub defined_in: Option<String>,
+    /// Config of this version, over the model's.
+    #[serde(default)]
+    pub config: Option<ModelConfig>,
 }
 
 impl VersionSpec {
@@ -205,6 +208,9 @@ pub struct ModelConfig {
     pub materialized: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// As written: a boolean, or a string that may hold Jinja.
+    #[serde(default)]
+    pub enabled: Option<serde_json::Value>,
 }
 
 /// YAML-only snapshot definition (dbt v1.9+).
@@ -656,6 +662,7 @@ models:
         let quoted = VersionSpec {
             v: serde_json::Value::String("2".to_string()),
             defined_in: None,
+            config: None,
         };
         assert_eq!(quoted.v_str(), "2");
 
@@ -663,6 +670,7 @@ models:
         let quoted_large = VersionSpec {
             v: serde_json::Value::String("10".to_string()),
             defined_in: None,
+            config: None,
         };
         assert_eq!(quoted_large.v_str(), "10");
 
@@ -670,6 +678,7 @@ models:
         let non_numeric = VersionSpec {
             v: serde_json::Value::String("alpha".to_string()),
             defined_in: None,
+            config: None,
         };
         assert_eq!(non_numeric.v_str(), "alpha");
 
@@ -678,6 +687,7 @@ models:
         let large_int = VersionSpec {
             v: serde_json::Value::String("9007199254740993".to_string()),
             defined_in: None,
+            config: None,
         };
         assert_eq!(large_int.v_str(), "9007199254740993");
 
@@ -685,6 +695,7 @@ models:
         let u64_num = VersionSpec {
             v: serde_json::Value::Number(serde_json::Number::from(i64::MAX as u64 + 1)),
             defined_in: None,
+            config: None,
         };
         assert_eq!(u64_num.v_str(), (i64::MAX as u64 + 1).to_string());
     }

@@ -5,16 +5,37 @@ use super::*;
 impl<'a> Interp<'a> {
     // ----- statements -----------------------------------------------------
 
-    pub(crate) fn run_template(&mut self, body: &'a [Stmt]) -> Ev<()> {
+    /// Run the template body. Returns the `enabled` config of the paths
+    /// that reach its end, or `None` when every path stopped.
+    pub(crate) fn run_template(&mut self, body: &'a [Stmt]) -> Ev<Option<PathEnabled>> {
         self.template = Some(body);
-        let state = State::new(
+        let mut state = State::new(
             vec![Scope::new()],
             Heap::default(),
             Output::Discard,
             Causes::default(),
         );
+        if let Some(base) = &self.enabled_base {
+            state.enabled.value = base.clone();
+        }
+        let initial = state.enabled.clone();
         match self.exec_block(state, body) {
-            Ok(_) | Err(Signal::Abort) | Err(Signal::Return(_)) => Ok(()),
+            Ok(flow) => Ok([
+                flow.normal,
+                flow.ret.map(|(state, _)| state),
+                flow.brk,
+                flow.cont,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|state| (state.path, state.enabled))
+            .reduce(|(a_path, a), (b_path, b)| {
+                let causes = a_path.union(&b_path);
+                (causes.clone(), a.merge(&b, &causes))
+            })
+            .map(|(_, enabled)| enabled)),
+            Err(Signal::Abort) => Ok(None),
+            Err(Signal::Return(_)) => Ok(Some(initial)),
             Err(signal @ (Signal::Budget | Signal::ProofRejected)) => Err(signal),
         }
     }

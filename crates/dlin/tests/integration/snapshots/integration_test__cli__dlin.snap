@@ -22,6 +22,10 @@ Data sources:
                   adapter.dispatch() is resolved when the choice does not depend on
                   the adapter. Calls into dbt's internal macros and adapter-dependent
                   dispatch can leave dependencies partial (see dependency_analysis).
+                  The enabled config of models is evaluated as dbt Fusion does, from
+                  dbt_project.yml, YAML and config() in SQL; disabled models and
+                  their tests are left out, and a model whose config depends on a
+                  run-time value is kept with an enablement field.
                   Generic tests (not_null, unique, etc.) are inferred from YAML declarations
                   with dlin-specific IDs — use manifest mode for exact dependency resolution.
   manifest        Read a pre-compiled manifest.json, the dependency graph recorded by
@@ -86,9 +90,11 @@ Options:
           
           By default, a command that builds the lineage graph prints at most one
           configuration warning and one dependency_analysis_summary diagnostic, which
-          counts the reasons of the whole project by type and namespace. With
-          --verbose it also prints one diagnostic per reason (with the node and the
-          call site) and per skipped input, and the info diagnostics for default
+          counts the reasons of the whole project by type and namespace, and one
+          enablement_summary diagnostic when the enabled config of some nodes is not
+          known statically. With --verbose it also prints one diagnostic per reason
+          (with the node and the call site), per node whose enabled config is not
+          known, and per skipped input, and the info diagnostics for default
           paths that do not exist. It changes no analysis. --quiet takes precedence.
 
   -h, --help

@@ -330,6 +330,9 @@ impl<'a> Interp<'a> {
                         }
                     }
                 }
+                if self.enabled_base.is_some() {
+                    self.config_enabled(st, &args, &kwargs, span)?;
+                }
                 Ok(AValue::Known(Value::from("")))
             }
             Builtin::ConfigGet => {
@@ -598,11 +601,15 @@ impl<'a> Interp<'a> {
         // A call already accepted on every way here is a dependency whether
         // or not the conditions since hold. A proof trial keeps the
         // conditions, since only its reasons are compared.
-        if self.proof.is_some() || !st.accept_call(call) {
+        let accepted = self.proof.is_none() && st.accept_call(call);
+        if !accepted {
             self.rec.add_causes(&st.path);
         }
         let at = self.site(span);
         if let Some(r) = &reference {
+            if self.record_config && self.proof.is_none() && (accepted || st.path.is_empty()) {
+                self.rec.unconditional_refs.insert(r.clone());
+            }
             self.rec.add_ref(r.clone(), at.clone());
         }
         if let Some(s) = &source {
@@ -648,5 +655,93 @@ impl<'a> Interp<'a> {
             }
         }
         Some(entries)
+    }
+
+    /// Apply the `enabled` of a `config()` call to the path, as dbt Fusion
+    /// does: the Jinja truth of the value decides whether rendering stops
+    /// here, and the value converted to a boolean is what the call sets. A
+    /// call without `enabled` sets the value from before rendering.
+    fn config_enabled(
+        &mut self,
+        st: &mut State,
+        args: &[AValue],
+        kwargs: &[(Arc<str>, AValue)],
+        span: Span,
+    ) -> Ev<()> {
+        let base = self.enabled_base.clone().unwrap_or(ConfigBool::Known(true));
+        let given = kwargs
+            .iter()
+            .find(|(key, _)| key.as_ref() == "enabled")
+            .map(|(_, value)| Ok(value.clone()))
+            .or_else(|| {
+                // `**kwargs` or a dict argument may hold it.
+                let unknown = kwargs
+                    .iter()
+                    .find(|(key, _)| key.as_ref() == "**")
+                    .and_then(|(_, value)| value.causes().cloned());
+                if let Some(causes) = unknown {
+                    return Some(Err(causes));
+                }
+                let dict = args.first()?;
+                match self.freeze(st, dict, span) {
+                    Ok(dict) => dict
+                        .get_attr("enabled")
+                        .ok()
+                        .filter(|value| !value.is_undefined())
+                        .map(|value| Ok(AValue::Known(value))),
+                    Err(causes) => Some(Err(causes)),
+                }
+            });
+        let (truth, value) = match given {
+            None => match &base {
+                ConfigBool::Known(value) => (Truth::Known(*value), base.clone()),
+                ConfigBool::Unknown(causes) => (Truth::Unknown(causes.clone()), base.clone()),
+            },
+            Some(Err(causes)) => (Truth::Unknown(causes.clone()), ConfigBool::Unknown(causes)),
+            Some(Ok(value)) => (
+                self.truth(st, &value, span),
+                self.config_bool(st, &value, span),
+            ),
+        };
+        match truth {
+            Truth::Known(false) => {
+                if self.record_config {
+                    self.rec.enabled_stops = Some(match self.rec.enabled_stops.take() {
+                        Some(stops) => stops.union(&st.path),
+                        None => st.path.clone(),
+                    });
+                }
+                return Err(Signal::Abort);
+            }
+            Truth::Known(true) => {}
+            Truth::Unknown(causes) => {
+                st.enabled.may_stop = Some(match st.enabled.may_stop.take() {
+                    Some(stops) => stops.union(&causes),
+                    None => causes,
+                });
+            }
+        }
+        st.enabled.value = value;
+        Ok(())
+    }
+
+    /// A config value converted to a boolean as dbt Fusion does: a string
+    /// is true when it is `true` in any case, and none is false.
+    fn config_bool(&self, st: &State, value: &AValue, span: Span) -> ConfigBool {
+        match self.freeze(st, value, span) {
+            Ok(value) => match value.kind() {
+                ValueKind::Bool => ConfigBool::Known(value.is_true()),
+                ValueKind::String => ConfigBool::Known(
+                    value
+                        .as_str()
+                        .is_some_and(|text| text.to_lowercase() == "true"),
+                ),
+                ValueKind::None | ValueKind::Undefined => ConfigBool::Known(false),
+                _ => ConfigBool::Unknown(
+                    self.unsupported("an enabled config that is not a boolean or a string", span),
+                ),
+            },
+            Err(causes) => ConfigBool::Unknown(causes),
+        }
     }
 }

@@ -361,6 +361,65 @@ pub(crate) struct State {
     /// path. Accepting one again cannot change the dependencies, whatever
     /// the conditions since.
     pub(crate) accepted: Arc<HashSet<AcceptedCall>>,
+    /// The `enabled` config set on this path, for a model whose `config()`
+    /// calls are evaluated.
+    pub(crate) enabled: PathEnabled,
+}
+
+/// A boolean config value that may be unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigBool {
+    Known(bool),
+    Unknown(Causes),
+}
+
+impl ConfigBool {
+    fn merge(&self, other: &Self, causes: &Causes) -> Self {
+        match (self, other) {
+            (Self::Known(a), Self::Known(b)) if a == b => self.clone(),
+            (Self::Unknown(a), Self::Unknown(b)) => Self::Unknown(a.union(b)),
+            (Self::Unknown(a), _) | (_, Self::Unknown(a)) => Self::Unknown(a.union(causes)),
+            _ => Self::Unknown(causes.clone()),
+        }
+    }
+}
+
+/// The `enabled` config of one path. dbt Fusion stops rendering a model at
+/// a `config()` call whose `enabled` is false in Jinja, so a path that
+/// continues has only passed calls that did not stop it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PathEnabled {
+    /// The value the last `config()` call set, or the value before the
+    /// first one.
+    pub(crate) value: ConfigBool,
+    /// Why the path may have stopped at a call whose value is unknown.
+    pub(crate) may_stop: Option<Causes>,
+}
+
+impl Default for PathEnabled {
+    fn default() -> Self {
+        Self {
+            value: ConfigBool::Known(true),
+            may_stop: None,
+        }
+    }
+}
+
+impl PathEnabled {
+    pub(crate) fn merge(&self, other: &Self, causes: &Causes) -> Self {
+        if self == other {
+            return self.clone();
+        }
+        let may_stop = match (&self.may_stop, &other.may_stop) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a.union(causes)),
+            (None, None) => None,
+        };
+        Self {
+            value: self.value.merge(&other.value, causes),
+            may_stop,
+        }
+    }
 }
 
 /// The most calls a path state tracks as accepted.
@@ -391,6 +450,7 @@ impl State {
             out,
             path,
             accepted: Arc::default(),
+            enabled: PathEnabled::default(),
         }
     }
 
@@ -649,11 +709,16 @@ impl Split<'_> {
 pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State {
     // Only what both paths accepted is accepted after them.
     let accepted = accepted_on_both(&a.accepted, &b.accepted);
+    let causes = split.causes(&a.path, &b.path);
+    let enabled = a.enabled.merge(&b.enabled, &causes);
     if a.same(&b) {
-        return State { accepted, ..a };
+        return State {
+            accepted,
+            enabled,
+            ..a
+        };
     }
     let common = a.path.intersection(&b.path);
-    let causes = split.causes(&a.path, &b.path);
     let scopes = a
         .scopes
         .iter()
@@ -706,6 +771,7 @@ pub(crate) fn merge_states_split(a: State, b: State, split: Split<'_>) -> State 
         out,
         path: common,
         accepted,
+        enabled,
     }
 }
 

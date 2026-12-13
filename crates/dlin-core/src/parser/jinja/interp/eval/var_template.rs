@@ -81,6 +81,7 @@ impl Interp<'_> {
                         caller.path.clone(),
                     );
                     frame.accepted = caller.accepted.clone();
+                    frame.enabled = caller.enabled.clone();
                     self.depth += 1;
                     self.var_template_tokens += token_count;
                     let result = self.exec_block(frame, &template.body);

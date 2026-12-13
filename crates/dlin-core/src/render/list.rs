@@ -15,6 +15,7 @@ pub const LIST_DEFAULT_FIELDS: &[&str] = &[
     "node_type",
     "file_path",
     "dependency_analysis",
+    "enablement",
 ];
 
 /// Resolve which fields to emit for list JSON, and validate field names.
@@ -215,6 +216,7 @@ mod tests {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         });
         let mut buf = Vec::new();
         render_list_json(&graph, &all_fields(), None, &mut buf, false).unwrap();

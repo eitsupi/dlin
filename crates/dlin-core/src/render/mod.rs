@@ -135,6 +135,7 @@ pub(crate) mod test_helpers {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         }
     }
 
@@ -156,6 +157,7 @@ pub(crate) mod test_helpers {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         }
     }
 
@@ -177,6 +179,7 @@ pub(crate) mod test_helpers {
             exposure: None,
             aliases: vec![],
             dependency_analysis: crate::graph::dependency::DependencyAnalysis::new([]),
+            enablement: None,
         }
     }
 

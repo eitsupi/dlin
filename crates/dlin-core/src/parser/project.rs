@@ -59,6 +59,15 @@ pub struct DbtProject {
 
     #[serde(default)]
     pub flags: ProjectFlags,
+
+    /// The raw `models:` configs.
+    #[serde(default)]
+    pub models: serde_json::Value,
+
+    /// The vars dbt renders `dbt_project.yml` with: those of `vars.yml`,
+    /// not the `vars:` of the file itself.
+    #[serde(skip)]
+    pub render_vars: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -237,6 +246,7 @@ impl DbtProject {
         let mut project: DbtProject = serde_json::from_value(raw_project)
             .context(format!("Failed to parse {}", project_file.display()))?;
         if let Some(vars) = file_vars {
+            project.render_vars = vars.clone();
             project.vars = vars;
         }
         Ok(project)
@@ -255,6 +265,16 @@ impl DbtProject {
             root_namespace: self.name.clone(),
             install_dir: self.package_install_dir(project_dir),
             dispatch_overrides: DispatchOverrides::from_project(&self.dispatch),
+        }
+    }
+
+    /// The `models:` configs that apply to the project's own models.
+    pub fn model_configs(&self, project_dir: &Path) -> ModelConfigs {
+        ModelConfigs {
+            project_name: self.name.clone(),
+            tree: self.models.clone(),
+            vars: self.render_vars.clone(),
+            model_paths: self.resolve_paths(project_dir).model_paths,
         }
     }
 
@@ -450,6 +470,66 @@ fn render_project_native_value(
         field,
         project_file,
     )?))
+}
+
+/// The `models:` configs of `dbt_project.yml`, which apply to a model by
+/// its fully qualified name: the project, the directories under its model
+/// path, and its name.
+#[derive(Debug, Clone, Default)]
+pub struct ModelConfigs {
+    pub project_name: String,
+    pub tree: serde_json::Value,
+    /// The vars the configs are rendered with.
+    pub vars: HashMap<String, serde_json::Value>,
+    /// Normalised model paths, which the directories are relative to.
+    pub model_paths: Vec<PathBuf>,
+}
+
+impl ModelConfigs {
+    /// The fully qualified name of the model in `sql_path` named `name`,
+    /// followed by `v{version}` for a versioned model.
+    pub(crate) fn fqn(&self, sql_path: &Path, name: &str, version: Option<&str>) -> Vec<String> {
+        let path = normalize_path(sql_path);
+        let mut fqn = vec![self.project_name.clone()];
+        if let Some(relative) = self
+            .model_paths
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+            && let Some(parent) = relative.parent()
+        {
+            fqn.extend(
+                parent
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+            );
+        }
+        fqn.push(name.to_string());
+        if let Some(version) = version {
+            fqn.push(format!("v{version}"));
+        }
+        fqn
+    }
+
+    /// The values of a config key, from the most general level of the
+    /// tree to the most specific one that `fqn` reaches. A key is the
+    /// config with a `+` prefix, or without one when its value is not a
+    /// mapping, which would be a directory.
+    pub(crate) fn values<'t>(&'t self, fqn: &[String], key: &str) -> Vec<&'t serde_json::Value> {
+        let plus = format!("+{key}");
+        let mut values = Vec::new();
+        let mut level = Some(&self.tree);
+        let mut parts = fqn.iter();
+        while let Some(node) = level.and_then(serde_json::Value::as_object) {
+            if let Some(value) = node
+                .get(&plus)
+                .or_else(|| node.get(key).filter(|value| !value.is_object()))
+            {
+                values.push(value);
+            }
+            level = parts.next().and_then(|part| node.get(part));
+        }
+        values
+    }
 }
 
 #[derive(Debug)]

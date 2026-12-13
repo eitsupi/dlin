@@ -19,6 +19,7 @@ expression: output
     "phantom": 0,
     "total": 12
   },
+  "enablement_unknown": 0,
   "edge_count": 10,
   "vars_count": 2,
   "manifest_status": null

@@ -365,6 +365,7 @@ impl<'a> Interp<'a> {
         let mut frame = State::new(scopes, heap, Output::Known(String::new()), st.path.clone());
         // The macro runs after what its caller accepted.
         frame.accepted = st.accepted.clone();
+        frame.enabled = st.enabled.clone();
         let mut positional = args.into_iter();
         // An unknown `**kwargs` may supply any parameter that is not given
         // positionally.
@@ -423,6 +424,7 @@ impl<'a> Interp<'a> {
         match merge_ret_split(normal, flow.ret, split) {
             Some((state, value)) => {
                 st.heap = state.heap;
+                st.enabled = state.enabled;
                 Ok(value)
             }
             None => Err(Signal::Abort),

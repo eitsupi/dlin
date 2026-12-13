@@ -312,7 +312,7 @@ pub(super) fn upstream_resource_candidates(
         .unwrap_or_default();
     let mut candidates = Vec::new();
     for unique_id in dependencies {
-        if let Some(node) = manifest.nodes.get(unique_id) {
+        if let Some(node) = manifest.enabled_node(unique_id) {
             let (kind, reason) = match node.resource_type.as_str() {
                 "model" => (TraceResourceKind::Model, None),
                 "seed" => (
@@ -372,7 +372,7 @@ fn missing_dependency_ids(manifest: &Manifest, owner_unique_id: &str) -> Vec<Str
         .flat_map(|node| &node.depends_on.nodes)
         .filter(|unique_id| {
             (unique_id.starts_with("model.") || unique_id.starts_with("snapshot."))
-                && !manifest.nodes.contains_key(*unique_id)
+                && manifest.enabled_node(unique_id).is_none()
         })
         .cloned()
         .collect()
@@ -629,5 +629,43 @@ fn extend_contribution(
         origin: contribution.origin.clone(),
         model_path,
         evidence,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disabled_dependency_is_missing_rather_than_a_candidate() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{
+                "nodes": {
+                    "model.p.a": {
+                        "unique_id": "model.p.a",
+                        "name": "a",
+                        "resource_type": "model",
+                        "relation_name": "db.main.a",
+                        "depends_on": { "nodes": [] },
+                        "config": { "enabled": false }
+                    },
+                    "model.p.b": {
+                        "unique_id": "model.p.b",
+                        "name": "b",
+                        "resource_type": "model",
+                        "relation_name": "db.main.b",
+                        "depends_on": { "nodes": ["model.p.a"] },
+                        "config": {},
+                        "compiled_code": "select * from db.main.a"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(upstream_resource_candidates(&manifest, "model.p.b").is_empty());
+        assert_eq!(
+            missing_dependency_ids(&manifest, "model.p.b"),
+            ["model.p.a"]
+        );
     }
 }

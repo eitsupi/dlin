@@ -91,6 +91,7 @@ pub(crate) fn run_summary_command(args: SummaryArgs) -> Result<()> {
             SourceType::Manifest => "manifest".to_string(),
         },
         node_counts,
+        enablement_unknown: render::summary::count_enablement_unknown(dag),
         edge_count,
         vars_count,
         manifest_status,

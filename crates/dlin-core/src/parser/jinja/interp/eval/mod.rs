@@ -17,8 +17,9 @@ use super::ir::{Arg, BinOp, Call, Expr, ExprKind, SourceId, Span, Stmt, Target, 
 use super::known;
 use super::library::MacroLibrary;
 use super::value::{
-    AValue, AcceptedCall, Builtin, Causes, Closure, ContextObject, Heap, HeapId, HeapObj, MacroRef,
-    Output, Reason, Scope, Split, State, merge_states, merge_states_split, merge_value,
+    AValue, AcceptedCall, Builtin, Causes, Closure, ConfigBool, ContextObject, Heap, HeapId,
+    HeapObj, MacroRef, Output, PathEnabled, Reason, Scope, Split, State, merge_states,
+    merge_states_split, merge_value,
 };
 use crate::graph::dependency::{
     AnalysisLimit, DependencyFunction, DependencyReason, ExtractionSite, RuntimeValueSource,
@@ -89,6 +90,8 @@ pub(crate) struct Recorder {
     pub(crate) refs: IndexSet<RefCall>,
     /// Where each of `refs` was first called, by index.
     pub(crate) ref_sites: Vec<ExtractionSite>,
+    /// The `refs` called on every path of the first rendering.
+    pub(crate) unconditional_refs: IndexSet<RefCall>,
     /// In the order first called.
     pub(crate) sources: IndexSet<SourceCall>,
     /// Where each of `sources` was first called, by index.
@@ -99,6 +102,8 @@ pub(crate) struct Recorder {
     pub(crate) decisions: IndexSet<Decision>,
     /// Whether `materialized` was set to a value that is not known.
     pub(crate) materialized_unknown: bool,
+    /// The conditions of the paths a `config()` call stopped, when one did.
+    pub(crate) enabled_stops: Option<Causes>,
 }
 
 impl Recorder {
@@ -230,6 +235,9 @@ pub(crate) struct Interp<'a> {
     pub(crate) rec: Recorder,
     /// Whether `config()` may still set values (only on the first pass).
     pub(crate) record_config: bool,
+    /// The model's `enabled` before its SQL is rendered, when the `enabled`
+    /// of its `config()` calls is evaluated.
+    pub(crate) enabled_base: Option<ConfigBool>,
 }
 
 impl<'a> Interp<'a> {
@@ -259,6 +267,45 @@ impl<'a> Interp<'a> {
             root_scopes: Vec::new(),
             rec: Recorder::default(),
             record_config: true,
+            enabled_base: None,
+        }
+    }
+
+    /// Evaluate a template for its value: the value of its expression when
+    /// `single`, a template that is one `{{ expression }}`, or else the
+    /// string it renders. `Err(None)` when it does not render.
+    pub(crate) fn evaluate_value(
+        &mut self,
+        body: &'a [Stmt],
+        single: bool,
+    ) -> Result<Value, Option<Causes>> {
+        let mut state = State::new(
+            vec![Scope::new()],
+            Heap::default(),
+            Output::Known(String::new()),
+            Causes::default(),
+        );
+        let span = Span::default_for_template();
+        let value = match body {
+            [Stmt::Emit(expr)] if single => self.eval(&mut state, expr),
+            _ => self
+                .exec_block(state.take(), body)
+                .and_then(|flow| match flow.normal {
+                    Some(end) => {
+                        state = end;
+                        let out = std::mem::replace(&mut state.out, Output::Discard);
+                        Ok(match out {
+                            // A rendered string is data, not markup.
+                            Output::Known(text) => AValue::Known(Value::from(text)),
+                            out => out.into_value(),
+                        })
+                    }
+                    None => Err(Signal::Abort),
+                }),
+        };
+        match value {
+            Ok(value) => self.freeze(&state, &value, span).map_err(Some),
+            Err(_) => Err(None),
         }
     }
 
