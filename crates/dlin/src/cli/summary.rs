@@ -83,7 +83,9 @@ Useful for getting a quick inventory of models, sources, etc.
 When model names are given as positional arguments or via stdin, only those nodes \
 are listed. Without arguments, all nodes are listed.
 
-Plain output: one node name per line, sorted alphabetically.
+Plain output: one node per line, its type and label separated by a tab, \
+sorted by type and then label. Labels are not unique, so to pass nodes to another \
+command, use unique_id from JSON output.
 JSON output: array of objects with unique_id, label, node_type, and metadata.
 
 Stdin/pipe support:
@@ -115,6 +117,9 @@ Examples:
 
   # Count models (combine with standard tools)
   dlin list --node-type model | wc -l
+
+  # Pass nodes to another command by unique ID (plain labels are not unique)
+  dlin list -s tag:finance -o json | jq -r '.[].unique_id' | dlin impact -o json
 
   # Pipeline: get impacted models, then fetch their SQL
   dlin impact orders -o json | jq -r '.[].impacted_nodes[].unique_id' | dlin list -o json --json-fields unique_id,sql_content
@@ -153,7 +158,8 @@ pub struct ListArgs {
     #[arg(long, env = "DLIN_REFRESH_CACHE", conflicts_with = "no_cache")]
     pub refresh_cache: bool,
 
-    /// Output format: plain (default) or json
+    /// Output format: plain (default) or json.
+    /// Plain labels are not unique; pass nodes to other commands by unique_id from json
     #[arg(short = 'o', long, default_value = "plain")]
     pub output: ListOutputFormat,
 

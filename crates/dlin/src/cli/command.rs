@@ -17,10 +17,11 @@ fn parse_impact_node_type(value: &str) -> Result<NodeType, String> {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Visualize dbt model lineage graph
+    // A doc comment here would replace the long help of the arguments.
+    #[command(about = "Visualize dbt model lineage graph")]
     Graph(GraphArgs),
 
-    /// List nodes in the dbt project (lightweight, no edges)
+    #[command(about = "List nodes in the dbt project (lightweight, no edges)")]
     List(ListArgs),
 
     /// Compute downstream impact analysis for a model (with severity scoring)
