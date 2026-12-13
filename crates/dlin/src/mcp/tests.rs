@@ -1417,9 +1417,13 @@ fn analyses_are_their_own_type_in_mcp_results() {
 
     let listed = list_nodes(&json!({"node_types": ["analysis"]}), &state).unwrap();
     assert_eq!(listed["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["nodes"][0]["unique_id"], "analysis.test.orders");
+    assert_eq!(listed["nodes"][0]["node_type"], "analysis");
 
     let found = find_nodes(&json!({"names": ["analysis.test.orders"]}), &state).unwrap();
     assert_eq!(found["count"], 1);
+    assert_eq!(found["nodes"][0]["unique_id"], "analysis.test.orders");
+    assert_eq!(found["nodes"][0]["node_type"], "analysis");
     let found = find_nodes(&json!({"names": ["orders"]}), &state).unwrap();
     assert_eq!(found["count"], 1);
     assert_eq!(found["nodes"][0]["unique_id"], "model.test.orders");
@@ -1437,8 +1441,8 @@ fn analyses_are_their_own_type_in_mcp_results() {
     )
     .unwrap();
     assert_eq!(impact["overall_severity"], "low");
-    assert_eq!(impact["affected_models"], json!(null));
-    assert_eq!(impact["affected_tests"], json!(null));
-    assert_eq!(impact["affected_exposures"], json!(null));
+    for count in ["affected_models", "affected_tests", "affected_exposures"] {
+        assert_eq!(impact.get(count), Some(&Value::Null), "{count}");
+    }
     assert_eq!(impact["page"]["total"], 1);
 }

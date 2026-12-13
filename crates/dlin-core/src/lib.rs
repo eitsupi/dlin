@@ -213,11 +213,11 @@ fn diagnose(what: String) -> Diagnostic {
         return Diagnostic {
             what,
             why: Some(
-                "file paths select nodes only for dbt files of this project that define them; other paths are ignored"
+                "the given paths yielded no node name or ID: paths outside the project's dbt files are ignored, and a models: entry does not select an analysis"
                     .to_string(),
             ),
             hint: Some(
-                "Pass node names or the project's SQL and YAML files. Run without inputs to see the whole project".to_string(),
+                "Pass node names, or SQL and YAML files that define nodes of this project. `dlin graph` and `dlin list` without inputs show the whole project".to_string(),
             ),
         };
     }

@@ -398,7 +398,7 @@ Focused SQL graph queries can report `exploration.status: "incomplete"` with ups
 
 MCP `get_lineage` uses the same format. Manifest queries use the declared dependencies. The absence of `exploration` does not prove completeness.
 
-An SQL file path selects the node with that file path by unique ID, even when other packages have a model with the same name. If multiple nodes share the path, dlin reports their IDs so you can select one. YAML paths expand to resource names. A `models:` entry never selects an analysis. Paths outside the project's dbt files are ignored. When inputs are given but none of them selects a node, as when `git diff` lists only other files, the command fails instead of showing the whole project; only running without inputs shows everything. An empty pipe counts as no input, so check that `git diff` printed something if that matters.
+An SQL file path selects the node with that file path by unique ID, even when other packages have a model with the same name. If multiple nodes share the path, dlin reports their IDs so you can select one. YAML paths expand to resource names. A `models:` entry never selects an analysis. Paths outside the project's dbt files are ignored. When paths are given but they yield no node name or ID, as when `git diff` lists only other files, the command fails instead of showing the whole project; `graph` and `list` show everything only when run without inputs. An empty pipe counts as no input, so check that `git diff` printed something if that matters.
 
 ### `list`
 

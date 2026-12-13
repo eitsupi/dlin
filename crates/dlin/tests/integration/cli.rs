@@ -497,6 +497,29 @@ fn test_stdin_selecting_no_node_is_an_error() {
 }
 
 #[test]
+fn test_stdin_selecting_no_node_reports_a_json_diagnostic() {
+    let output = run_with_stdin(
+        &["impact", "-q", "--error-format", "json"],
+        b"docs/README.md\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostic: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(diagnostic["level"], "error");
+    assert_eq!(
+        diagnostic["what"],
+        "no nodes found for the given inputs: docs/README.md"
+    );
+    assert!(diagnostic["why"].is_string());
+    assert!(
+        diagnostic["hint"]
+            .as_str()
+            .unwrap()
+            .contains("`dlin graph` and `dlin list` without inputs")
+    );
+}
+
+#[test]
 fn test_stdin_ignores_non_dbt_files_beside_a_node() {
     let model = super::fixture_dir().join("models/staging/stg_orders.sql");
     let stdin = format!("docs/README.md\n{}\n", model.display());
