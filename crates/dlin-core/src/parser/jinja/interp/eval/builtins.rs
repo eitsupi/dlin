@@ -607,7 +607,9 @@ impl<'a> Interp<'a> {
         }
         let at = self.site(span);
         if let Some(r) = &reference {
-            if self.record_config && self.proof.is_none() && (accepted || st.path.is_empty()) {
+            // A call accepted before on this path may still sit under a
+            // condition, so only the path tells that every path calls it.
+            if self.record_config && self.proof.is_none() && st.path.is_empty() {
                 self.rec.unconditional_refs.insert(r.clone());
             }
             self.rec.add_ref(r.clone(), at.clone());

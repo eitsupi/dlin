@@ -326,7 +326,7 @@ models:
             (
                 "tests/check.sql",
                 r#"{% if target.name == 'prod' %}
-select * from {{ ref('b') }}
+select * from {{ ref('b') }} union all select * from {{ ref('b') }}
 {% else %}
 select * from {{ ref('a') }}
 {% endif %}"#,
