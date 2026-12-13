@@ -2,7 +2,6 @@ use std::io::{self, IsTerminal, Write};
 
 use serde::Serialize;
 
-use crate::graph::filter::KNOWN_NODE_TYPE_LABELS;
 use crate::graph::types::*;
 
 /// Summary report data, suitable for both text and JSON rendering.
@@ -27,8 +26,28 @@ pub struct NodeCounts {
     pub semantic_model: usize,
     pub metric: usize,
     pub saved_query: usize,
+    pub analysis: usize,
     pub phantom: usize,
     pub total: usize,
+}
+
+impl NodeCounts {
+    /// The number of nodes of one type.
+    pub fn of(&self, node_type: NodeType) -> usize {
+        match node_type {
+            NodeType::Model => self.model,
+            NodeType::Source => self.source,
+            NodeType::Seed => self.seed,
+            NodeType::Snapshot => self.snapshot,
+            NodeType::Test => self.test,
+            NodeType::Exposure => self.exposure,
+            NodeType::SemanticModel => self.semantic_model,
+            NodeType::Metric => self.metric,
+            NodeType::SavedQuery => self.saved_query,
+            NodeType::Analysis => self.analysis,
+            NodeType::Phantom => self.phantom,
+        }
+    }
 }
 
 /// Maximum number of file names to show in text output.
@@ -77,6 +96,7 @@ pub fn count_nodes(graph: &LineageGraph) -> NodeCounts {
     let mut semantic_model = 0;
     let mut metric = 0;
     let mut saved_query = 0;
+    let mut analysis = 0;
     let mut phantom = 0;
 
     for idx in graph.node_indices() {
@@ -90,6 +110,7 @@ pub fn count_nodes(graph: &LineageGraph) -> NodeCounts {
             NodeType::SemanticModel => semantic_model += 1,
             NodeType::Metric => metric += 1,
             NodeType::SavedQuery => saved_query += 1,
+            NodeType::Analysis => analysis += 1,
             NodeType::Phantom => phantom += 1,
         }
     }
@@ -103,6 +124,7 @@ pub fn count_nodes(graph: &LineageGraph) -> NodeCounts {
         + semantic_model
         + metric
         + saved_query
+        + analysis
         + phantom;
     NodeCounts {
         model,
@@ -114,6 +136,7 @@ pub fn count_nodes(graph: &LineageGraph) -> NodeCounts {
         semantic_model,
         metric,
         saved_query,
+        analysis,
         phantom,
         total,
     }
@@ -159,21 +182,10 @@ pub fn render_summary_text<W: Write>(report: &SummaryReport, w: &mut W) -> io::R
     writeln!(w)?;
 
     writeln!(w, "Nodes:")?;
-    for &type_label in KNOWN_NODE_TYPE_LABELS {
-        let count = match type_label {
-            "model" => report.node_counts.model,
-            "source" => report.node_counts.source,
-            "seed" => report.node_counts.seed,
-            "snapshot" => report.node_counts.snapshot,
-            "test" => report.node_counts.test,
-            "exposure" => report.node_counts.exposure,
-            "semantic_model" => report.node_counts.semantic_model,
-            "metric" => report.node_counts.metric,
-            "saved_query" => report.node_counts.saved_query,
-            _ => 0,
-        };
+    for node_type in NodeType::RESOURCE_TYPES {
+        let count = report.node_counts.of(node_type);
         if count > 0 {
-            writeln!(w, "  {:<12} {}", type_label, count)?;
+            writeln!(w, "  {:<12} {}", node_type.label(), count)?;
         }
     }
     if report.node_counts.phantom > 0 {
@@ -254,6 +266,7 @@ mod tests {
                 semantic_model: 0,
                 metric: 0,
                 saved_query: 0,
+                analysis: 0,
                 phantom: 0,
                 total: 12,
             },
@@ -275,6 +288,27 @@ mod tests {
         assert_eq!(counts.snapshot, 0);
         assert_eq!(counts.phantom, 0);
         assert_eq!(counts.total, 5);
+    }
+
+    #[test]
+    fn test_analyses_are_counted_apart_from_models() {
+        let mut graph = crate::render::test_helpers::make_sample_lineage_graph();
+        graph.add_node(crate::render::test_helpers::make_node(
+            "analysis.orders_report",
+            "orders_report",
+            NodeType::Analysis,
+        ));
+        let counts = count_nodes(&graph);
+        assert_eq!(counts.model, 2);
+        assert_eq!(counts.analysis, 1);
+        assert_eq!(counts.total, 6);
+
+        let mut report = make_report();
+        report.node_counts = counts;
+        let mut buf = Vec::new();
+        render_summary_text(&report, &mut buf).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("  analysis     1\n"), "{output}");
     }
 
     #[test]

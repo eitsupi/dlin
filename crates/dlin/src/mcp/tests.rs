@@ -1364,3 +1364,85 @@ fn tools_take_arguments_as_an_object() {
         assert_eq!(err, (-32602, "arguments must be an object".to_string()));
     }
 }
+
+#[test]
+fn every_node_type_filter_offers_the_same_types() {
+    let expected = json!(dlin_core::graph::filter::KNOWN_NODE_TYPE_LABELS);
+    assert!(expected.as_array().unwrap().contains(&json!("analysis")));
+    let mut filters = 0;
+    for tool in tools() {
+        if let Some(items) = tool["inputSchema"]["properties"]["node_types"].get("items") {
+            assert_eq!(items["enum"], expected, "{}", tool["name"]);
+            filters += 1;
+        }
+    }
+    assert_eq!(filters, 3);
+}
+
+fn analysis_state() -> (tempfile::TempDir, McpState) {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("target")).unwrap();
+    let manifest = r#"{
+  "metadata": {"adapter_type": "postgres"},
+  "nodes": {
+    "model.test.orders": {
+      "unique_id": "model.test.orders", "name": "orders",
+      "resource_type": "model", "depends_on": {"nodes": []},
+      "config": {"materialized": "table", "tags": []}
+    },
+    "analysis.test.orders": {
+      "unique_id": "analysis.test.orders", "name": "orders",
+      "resource_type": "analysis", "depends_on": {"nodes": ["model.test.orders"]},
+      "config": {"tags": []}
+    }
+  }, "sources": {}, "exposures": {}
+}"#;
+    std::fs::write(tmp.path().join("target/manifest.json"), manifest).unwrap();
+    let state = McpState::load(McpArgs {
+        project_dir: tmp.path().to_path_buf(),
+        manifest_path: None,
+        dialect: None,
+    })
+    .unwrap();
+    (tmp, state)
+}
+
+#[test]
+fn analyses_are_their_own_type_in_mcp_results() {
+    let (_tmp, state) = analysis_state();
+
+    let summary = body(&call_tool(&json!({"name": "get_project_summary"}), &state).unwrap());
+    assert_eq!(summary["node_counts"]["model"], 1);
+    assert_eq!(summary["node_counts"]["analysis"], 1);
+
+    let listed = list_nodes(&json!({"node_types": ["analysis"]}), &state).unwrap();
+    assert_eq!(listed["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["nodes"][0]["unique_id"], "analysis.test.orders");
+    assert_eq!(listed["nodes"][0]["node_type"], "analysis");
+
+    let found = find_nodes(&json!({"names": ["analysis.test.orders"]}), &state).unwrap();
+    assert_eq!(found["count"], 1);
+    assert_eq!(found["nodes"][0]["unique_id"], "analysis.test.orders");
+    assert_eq!(found["nodes"][0]["node_type"], "analysis");
+    let found = find_nodes(&json!({"names": ["orders"]}), &state).unwrap();
+    assert_eq!(found["count"], 1);
+    assert_eq!(found["nodes"][0]["unique_id"], "model.test.orders");
+    let found = find_nodes(
+        &json!({"names": ["orders"], "node_types": ["analysis"]}),
+        &state,
+    )
+    .unwrap();
+    assert_eq!(found["count"], 0);
+    assert_eq!(found["not_found"], json!(["orders"]));
+
+    let impact = get_impact(
+        &json!({"model": "orders", "node_types": ["analysis"]}),
+        &state,
+    )
+    .unwrap();
+    assert_eq!(impact["overall_severity"], "low");
+    for count in ["affected_models", "affected_tests", "affected_exposures"] {
+        assert_eq!(impact.get(count), Some(&Value::Null), "{count}");
+    }
+    assert_eq!(impact["page"]["total"], 1);
+}

@@ -22,6 +22,7 @@ const LEGEND_TYPES: &[(&str, &str)] = &[
     ("semantic_model", "#16A085"),
     ("metric", "#D35400"),
     ("saved_query", "#2980B9"),
+    ("analysis", "#7F8C8D"),
     ("phantom", "#BDC3C7"),
 ];
 
@@ -40,6 +41,7 @@ fn node_fill(node_type: NodeType) -> &'static str {
         NodeType::SemanticModel => "#16A085",
         NodeType::Metric => "#D35400",
         NodeType::SavedQuery => "#2980B9",
+        NodeType::Analysis => "#7F8C8D",
         NodeType::Phantom => "#BDC3C7",
     }
 }
@@ -449,5 +451,17 @@ mod tests {
 
         let exp_style = edge_style(EdgeType::Exposure);
         assert!(exp_style.contains("stroke-width:2.5"));
+    }
+
+    #[test]
+    fn test_analysis_is_prefixed_colored_and_in_legend() {
+        let mut graph = LineageGraph::new();
+        let model = graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        let analysis = graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        graph.add_edge(model, analysis, EdgeData::direct(EdgeType::Ref));
+        let output = render_to_string(&graph);
+        assert!(output.contains(">analysis:orders<"));
+        assert!(output.contains("#7F8C8D"));
+        assert!(output.contains(">analysis<"));
     }
 }

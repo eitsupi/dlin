@@ -178,6 +178,7 @@ fn colorize_node(text: &str, node_type: NodeType) -> String {
         NodeType::SemanticModel => text.green().bold().to_string(),
         NodeType::Metric => text.yellow().bold().to_string(),
         NodeType::SavedQuery => text.blue().to_string(),
+        NodeType::Analysis => text.bright_blue().to_string(),
         NodeType::Phantom => text.white().dimmed().to_string(),
     }
 }
@@ -186,7 +187,7 @@ fn print_legend_to_writer<W: Write>(w: &mut W) -> io::Result<()> {
     writeln!(w, "{}", "Legend:".bold())?;
     writeln!(
         w,
-        "  {} {} {} {} {} {} {} {} {} {}",
+        "  {} {} {} {} {} {} {} {} {} {} {}",
         "model".blue().bold(),
         "source".green(),
         "seed".yellow(),
@@ -196,6 +197,7 @@ fn print_legend_to_writer<W: Write>(w: &mut W) -> io::Result<()> {
         "semantic_model".green().bold(),
         "metric".yellow().bold(),
         "saved_query".blue(),
+        "analysis".bright_blue(),
         "phantom".dimmed(),
     )?;
     Ok(())
@@ -413,5 +415,17 @@ mod tests {
         assert!(output.contains("──ref──>"));
         assert!(output.contains("──test─>"));
         assert!(output.contains("──exp──>"));
+    }
+
+    #[test]
+    fn test_analysis_is_prefixed_and_in_legend() {
+        let mut graph = LineageGraph::new();
+        let model = graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        let analysis = graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        graph.add_edge(model, analysis, EdgeData::direct(EdgeType::Ref));
+        let output = render_to_string(&graph);
+        assert!(output.contains("analysis:orders"));
+        let legend = output.split("Legend:").nth(1).unwrap();
+        assert!(legend.contains("analysis"));
     }
 }

@@ -104,6 +104,7 @@ fn test_known_node_type_labels_matches_node_type_variants() {
         NodeType::SemanticModel,
         NodeType::Metric,
         NodeType::SavedQuery,
+        NodeType::Analysis,
     ];
     for nt in &all_types {
         assert!(

@@ -28,7 +28,7 @@ pub(super) fn tools() -> Vec<Value> {
                     "query": { "type": "string", "description": "Case-insensitive substring filter applied to node name, description, tags, and file path. Returns all nodes when omitted." },
                     "node_types": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["model", "source", "seed", "snapshot", "test", "exposure", "semantic_model", "metric", "saved_query"] },
+                        "items": { "type": "string", "enum": KNOWN_NODE_TYPE_LABELS },
                         "description": "Node types to include. Defaults to all types when omitted."
                     }
                 },
@@ -41,11 +41,11 @@ pub(super) fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "names": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Node names (e.g. 'orders') or dbt unique IDs (e.g. 'model.my_project.orders', 'source.my_project.raw.orders') to look up. Exact IDs take precedence. Short names prefer models; remaining ambiguities return candidate IDs." },
+                    "names": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Node names (e.g. 'orders') or dbt unique IDs (e.g. 'model.my_project.orders', 'source.my_project.raw.orders') to look up. Exact IDs take precedence. Short names prefer existing nodes over unresolved references, then models; remaining ambiguities return candidate IDs. Use the unique ID for an analysis that shares its name with a model." },
                     "node_types": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["model", "source", "seed", "snapshot", "test", "exposure", "semantic_model", "metric", "saved_query"] },
-                        "description": "Restrict results to these node types. Nodes whose type does not match are reported in not_found."
+                        "items": { "type": "string", "enum": KNOWN_NODE_TYPE_LABELS },
+                        "description": "Restrict results to these node types. Nodes whose type does not match are reported in not_found. The filter applies after name resolution, so give the unique ID of an analysis that shares its name with a model."
                     }
                 },
                 "required": ["names"],
@@ -58,7 +58,7 @@ pub(super) fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "models": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Names or unique IDs of the models to centre the lineage on. At least one is required. Exact IDs take precedence. Short names prefer models; remaining ambiguities return candidate IDs." },
+                    "models": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Names or unique IDs of the models to centre the lineage on. At least one is required. Exact IDs take precedence. Short names prefer existing nodes over unresolved references, then models; remaining ambiguities return candidate IDs. Use the unique ID for an analysis that shares its name with a model." },
                     "upstream_depth": { "type": "integer", "minimum": 0, "default": 1, "description": "Number of hops to traverse toward sources. Default: 1." },
                     "downstream_depth": { "type": "integer", "minimum": 0, "default": 1, "description": "Number of hops to traverse toward exposures and consumers. Default: 1." }
                 },
@@ -72,7 +72,7 @@ pub(super) fn tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "model": { "type": "string", "description": "Name or unique ID of the model whose downstream impact to analyse. Exact IDs take precedence. Short names prefer models; remaining ambiguities return candidate IDs." },
+                    "model": { "type": "string", "description": "Name or unique ID of the model whose downstream impact to analyse. Exact IDs take precedence. Short names prefer existing nodes over unresolved references, then models; remaining ambiguities return candidate IDs. Use the unique ID for an analysis that shares its name with a model." },
                     "node_types": {
                         "type": "array",
                         "minItems": 1,

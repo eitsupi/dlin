@@ -14,7 +14,8 @@ expression: output
       "exposure",
       "semantic_model",
       "metric",
-      "saved_query"
+      "saved_query",
+      "analysis"
     ],
     "overall_severity": "critical",
     "affected_models": 1,

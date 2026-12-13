@@ -117,6 +117,7 @@ fn collect_manifest_freshness_inputs(
     let mut inputs = files
         .model_sql_files
         .into_iter()
+        .chain(files.analysis_sql_files)
         .chain(files.macro_sql_files)
         .chain(files.seed_files)
         .chain(files.snapshot_sql_files)

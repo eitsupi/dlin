@@ -735,4 +735,21 @@ mod tests {
 
         assert!(node["exposure"].is_null());
     }
+
+    #[test]
+    fn test_analysis_node_type() {
+        let mut graph = LineageGraph::new();
+        let model = graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        let analysis = graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        graph.add_edge(model, analysis, EdgeData::direct(EdgeType::Ref));
+        let output: serde_json::Value = serde_json::from_str(&render_to_string(&graph)).unwrap();
+        let analysis = output["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["unique_id"] == "analysis.orders")
+            .unwrap();
+        assert_eq!(analysis["node_type"], "analysis");
+        assert_eq!(analysis["label"], "orders");
+    }
 }

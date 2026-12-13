@@ -11,34 +11,83 @@ use super::exploration::{Exploration, ExplorationGap, ExplorationKind, project_e
 use super::types::*;
 
 /// Resolve a name with canonical ID, alias, label, and ID suffix precedence.
-/// At the first matching stage, a bare name prefers model candidates.
+/// A bare name prefers real nodes over phantom ones across these stages,
+/// then model candidates at the first stage with a real node.
 pub fn find_node_by_name(graph: &LineageGraph, name: &str) -> Result<Option<NodeIndex>> {
-    let canonical = collect_matches(graph, |node| node.unique_id == name);
+    find_node_where(graph, name, |_| true)
+}
+
+/// Resolve a name like [`find_node_by_name`], but only among models and
+/// unresolved model references, as a `models:` YAML entry names them.
+pub fn find_model_by_name(graph: &LineageGraph, name: &str) -> Result<Option<NodeIndex>> {
+    find_node_where(graph, name, |node| match node.node_type {
+        NodeType::Model => true,
+        NodeType::Phantom => node.unique_id.starts_with("model."),
+        _ => false,
+    })
+}
+
+fn find_node_where(
+    graph: &LineageGraph,
+    name: &str,
+    candidate: impl Fn(&NodeData) -> bool,
+) -> Result<Option<NodeIndex>> {
+    let canonical = collect_matches(graph, |node| candidate(node) && node.unique_id == name);
     if !canonical.is_empty() {
         return lookup_result(graph, name, canonical, false);
     }
 
-    let aliases = collect_matches(graph, |node| {
-        node.aliases
-            .iter()
-            .flat_map(|alias| alias_spellings(alias))
-            .any(|spelling| spelling == name)
-    });
     let prefer_model = !name.contains('.');
-    if !aliases.is_empty() {
-        return lookup_result(graph, name, aliases, prefer_model);
-    }
-
-    let labels = collect_matches(graph, |node| node.label == name);
-    if !labels.is_empty() {
-        return lookup_result(graph, name, labels, prefer_model);
-    }
-
     let suffix = format!(".{name}");
-    let suffix_matches = collect_matches(graph, |node| {
-        node.node_type != NodeType::Phantom && node.unique_id.ends_with(&suffix)
-    });
-    lookup_result(graph, name, suffix_matches, prefer_model)
+    let stages: [&dyn Fn(&NodeData) -> bool; 3] = [
+        &|node| {
+            node.aliases
+                .iter()
+                .flat_map(|alias| alias_spellings(alias))
+                .any(|spelling| spelling == name)
+        },
+        &|node| node.label == name,
+        &|node| node.node_type != NodeType::Phantom && node.unique_id.ends_with(&suffix),
+    ];
+    // A bare name looks past a stage with only unresolved references, such
+    // as a versioned model whose SQL is missing, for a node of the project.
+    let mut unresolved = Vec::new();
+    for stage in stages {
+        let matches = collect_matches(graph, |node| candidate(node) && stage(node));
+        if matches.is_empty() {
+            continue;
+        }
+        if prefer_model
+            && matches
+                .iter()
+                .all(|&idx| graph[idx].node_type == NodeType::Phantom)
+        {
+            if unresolved.is_empty() {
+                unresolved = matches;
+            }
+            continue;
+        }
+        return lookup_result(graph, name, matches, prefer_model);
+    }
+    lookup_result(graph, name, unresolved, prefer_model)
+}
+
+/// Analyses that a bare `name` also matches when it resolves to a model.
+fn analyses_shadowed_by<'g>(
+    graph: &'g LineageGraph,
+    name: &str,
+    resolved: NodeIndex,
+) -> Vec<&'g str> {
+    if name.contains('.') || graph[resolved].node_type != NodeType::Model {
+        return Vec::new();
+    }
+    let mut analyses: Vec<&str> = graph
+        .node_weights()
+        .filter(|node| node.node_type == NodeType::Analysis && node.label == name)
+        .map(|node| node.unique_id.as_str())
+        .collect();
+    analyses.sort_unstable();
+    analyses
 }
 
 fn alias_spellings(alias: &str) -> impl Iterator<Item = &str> {
@@ -65,6 +114,15 @@ fn lookup_result(
     mut matches: Vec<NodeIndex>,
     prefer_model: bool,
 ) -> Result<Option<NodeIndex>> {
+    // An unresolved reference can share its name with a node that `ref()`
+    // cannot reach, such as an analysis.
+    if prefer_model
+        && matches
+            .iter()
+            .any(|&idx| graph[idx].node_type != NodeType::Phantom)
+    {
+        matches.retain(|&idx| graph[idx].node_type != NodeType::Phantom);
+    }
     if prefer_model
         && matches
             .iter()
@@ -102,6 +160,15 @@ pub fn resolve_focus_nodes(graph: &LineageGraph, names: &[String]) -> Result<Vec
     let mut indices = Vec::new();
     for name in names {
         if let Some(idx) = find_node_by_name(graph, name)? {
+            let analyses = analyses_shadowed_by(graph, name, idx);
+            if !analyses.is_empty() {
+                crate::warn!(
+                    "'{}' selects {}; select an analysis of the same name by its unique ID: {}",
+                    name,
+                    graph[idx].unique_id,
+                    analyses.join(", ")
+                );
+            }
             indices.push(idx);
         } else {
             crate::warn!(

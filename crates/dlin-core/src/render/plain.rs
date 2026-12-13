@@ -58,4 +58,13 @@ mod tests {
         let output = render_to_string(&graph);
         insta::assert_snapshot!(output);
     }
+
+    #[test]
+    fn test_analysis_keeps_its_bare_label() {
+        let mut graph = LineageGraph::new();
+        let model = graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        let analysis = graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        graph.add_edge(model, analysis, EdgeData::direct(EdgeType::Ref));
+        assert_eq!(render_to_string(&graph), "orders\norders\n");
+    }
 }

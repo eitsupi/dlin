@@ -19,13 +19,16 @@ pub enum NodeType {
     SemanticModel,
     Metric,
     SavedQuery,
+    /// A SQL file under `analysis-paths`. dbt compiles it but does not build
+    /// a relation for it, and `ref()` cannot resolve to it.
+    Analysis,
     /// Unresolved reference (phantom node)
     Phantom,
 }
 
 impl NodeType {
     /// Public resource types, in report order.
-    pub const RESOURCE_TYPES: [Self; 9] = [
+    pub const RESOURCE_TYPES: [Self; 10] = [
         Self::Model,
         Self::Source,
         Self::Seed,
@@ -35,6 +38,7 @@ impl NodeType {
         Self::SemanticModel,
         Self::Metric,
         Self::SavedQuery,
+        Self::Analysis,
     ];
 
     pub fn from_resource_label(label: &str) -> Option<Self> {
@@ -54,6 +58,7 @@ impl NodeType {
             NodeType::SemanticModel => "sem:",
             NodeType::Metric => "metric:",
             NodeType::SavedQuery => "sq:",
+            NodeType::Analysis => "analysis:",
             NodeType::Phantom => "?:",
         }
     }
@@ -69,6 +74,7 @@ impl NodeType {
             NodeType::SemanticModel => "semantic_model",
             NodeType::Metric => "metric",
             NodeType::SavedQuery => "saved_query",
+            NodeType::Analysis => "analysis",
             NodeType::Phantom => "phantom",
         }
     }

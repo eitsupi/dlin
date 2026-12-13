@@ -1,6 +1,21 @@
 use std::path::PathBuf;
 use thiserror::Error;
 
+/// The first few inputs, so that a long list from `git diff` stays readable.
+fn summarize_inputs(inputs: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = inputs
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if inputs.len() > SHOWN {
+        text.push_str(&format!(" and {} more", inputs.len() - SHOWN));
+    }
+    text
+}
+
 #[derive(Error, Debug)]
 #[allow(dead_code)]
 pub enum DbtLineageError {
@@ -31,6 +46,10 @@ pub enum DbtLineageError {
 
     #[error("model not found: {0}")]
     ModelNotFound(String),
+
+    /// Inputs were given, but none of them named a node.
+    #[error("no nodes found for the given inputs: {}", summarize_inputs(.0))]
+    NoNodesForInputs(Vec<String>),
 
     #[error("ambiguous node name '{name}': {}. Specify a unique_id.", .candidates.join(", "))]
     AmbiguousNodeName {

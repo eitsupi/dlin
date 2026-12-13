@@ -283,4 +283,18 @@ mod tests {
             serde_json::json!({"status": "complete", "unresolved": []})
         );
     }
+
+    #[test]
+    fn test_plain_tells_analysis_from_model_by_type() {
+        let mut graph = LineageGraph::new();
+        let model = graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        let analysis = graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        graph.add_edge(model, analysis, EdgeData::direct(EdgeType::Ref));
+        let mut buf = Vec::new();
+        render_list_plain(&graph, &mut buf).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "analysis\torders\nmodel\torders\n"
+        );
+    }
 }

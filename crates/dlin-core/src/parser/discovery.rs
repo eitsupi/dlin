@@ -12,6 +12,9 @@ use crate::graph::dependency::{
 #[derive(Debug, Default)]
 pub struct DiscoveredFiles {
     pub model_sql_files: Vec<PathBuf>,
+    /// SQL files under `analysis-paths`. They become nodes with an
+    /// `analysis.` unique_id, which `ref()` does not resolve to.
+    pub analysis_sql_files: Vec<PathBuf>,
     pub seed_files: Vec<PathBuf>,
     pub snapshot_sql_files: Vec<PathBuf>,
     pub test_sql_files: Vec<PathBuf>,
@@ -31,6 +34,7 @@ impl DiscoveredFiles {
     /// parsed later.
     pub fn found_file_count(&self) -> usize {
         self.model_sql_files.len()
+            + self.analysis_sql_files.len()
             + self.seed_files.len()
             + self.snapshot_sql_files.len()
             + self.test_sql_files.len()
@@ -96,9 +100,12 @@ pub fn discover_files(paths: &ResolvedPaths) -> Result<DiscoveredFiles> {
                 continue;
             };
             match setting {
-                // Analyses are treated as models, consistent with manifest mode.
-                PathSetting::ModelPaths | PathSetting::AnalysisPaths => {
+                PathSetting::ModelPaths => {
                     discovered.model_sql_files.extend(walked.sql);
+                    discovered.yaml_files.extend(walked.yaml);
+                }
+                PathSetting::AnalysisPaths => {
+                    discovered.analysis_sql_files.extend(walked.sql);
                     discovered.yaml_files.extend(walked.yaml);
                 }
                 PathSetting::SeedPaths => {
@@ -425,7 +432,7 @@ mod tests {
         fs::create_dir_all(&models_dir).unwrap();
         fs::write(models_dir.join("model_a.sql"), "SELECT 1").unwrap();
 
-        // Analyses (should be treated as models)
+        // Analyses
         let analyses_dir = project_dir.join("analyses");
         fs::create_dir_all(&analyses_dir).unwrap();
         fs::write(analyses_dir.join("my_analysis.sql"), "SELECT 1").unwrap();
@@ -443,8 +450,12 @@ mod tests {
         };
 
         let discovered = discover_files(&paths).unwrap();
-        // Analysis SQL files are added to model_sql_files
-        assert_eq!(discovered.model_sql_files.len(), 2);
+        // Analysis SQL files are kept apart from model files
+        assert_eq!(discovered.model_sql_files.len(), 1);
+        assert_eq!(
+            discovered.analysis_sql_files,
+            vec![tmp.path().join("analyses/my_analysis.sql")]
+        );
         // Analysis YAML files are collected
         assert_eq!(discovered.yaml_files.len(), 1);
     }
@@ -591,7 +602,8 @@ mod tests {
             origins: Default::default(),
         };
         let discovered = discover_files(&paths).unwrap();
-        assert_eq!(discovered.model_sql_files.len(), 2);
+        assert_eq!(discovered.model_sql_files.len(), 1);
+        assert_eq!(discovered.analysis_sql_files.len(), 1);
         assert_eq!(discovered.snapshot_sql_files.len(), 1);
         assert_eq!(discovered.test_sql_files.len(), 1);
         assert_eq!(discovered.macro_sql_files.len(), 1);

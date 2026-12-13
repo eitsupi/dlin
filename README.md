@@ -390,13 +390,15 @@ These synthetic results use artifacts derived from the real dbt fixture. Each ti
 
 ## Key subcommands
 
-For `graph`, `list`, and `impact`, an exact unique ID takes precedence. A short name prefers models when other node types share the name. If multiple candidates remain, the command reports their IDs and asks you to specify one. `--node-type` filters the output, and `--select` matches a set of nodes.
+For `graph`, `list`, and `impact`, an exact unique ID takes precedence. A short name prefers existing nodes over unresolved references, and models when other node types share the name. If multiple candidates remain, the command reports their IDs and asks you to specify one. `--node-type` filters the output, and `--select` matches a set of nodes.
+
+SQL files under `analysis-paths` are nodes of type `analysis`, with IDs such as `analysis.<name>` in SQL mode and `analysis.<package>.<name>` in manifest mode. Their `ref()` and `source()` calls are dependencies, but `ref()` never resolves to an analysis, as in dbt. Unlike `dbt ls`, the default output includes analyses; use `--node-type` to leave them out. Column lineage does not cover them. To select an analysis that shares its name with a model, use its unique ID; the short name selects the model and warns about the analysis.
 
 Focused SQL graph queries can report `exploration.status: "incomplete"` with upstream `gaps`. Consumer gaps give the node ID, its shortest depth from a focus, and the reasons. Consumers at the depth limit are excluded. Project gaps include skipped inputs and have no consumer or depth. Output filters do not hide diagnostics. Text formats summarize gaps on stderr, with details under `--verbose`.
 
 MCP `get_lineage` uses the same format. Manifest queries use the declared dependencies. The absence of `exploration` does not prove completeness.
 
-An SQL file path selects the node with that file path by unique ID, even when other packages have a model with the same name. If multiple nodes share the path, dlin reports their IDs so you can select one. YAML paths expand to resource names.
+An SQL file path selects the node with that file path by unique ID, even when other packages have a model with the same name. If multiple nodes share the path, dlin reports their IDs so you can select one. YAML paths expand to resource names. A `models:` entry selects only a model or an unresolved model reference, such as a declared version whose SQL file is missing; an entry that matches neither is skipped with a warning. Paths outside the project's dbt files are ignored. When paths are given but they yield no node name or ID, as when `git diff` lists only other files, the command fails instead of showing the whole project; `graph` and `list` show everything only when run without inputs. An empty pipe counts as no input, so check that `git diff` printed something if that matters. Plain output gives names, which do not tell apart nodes that share one; to pass nodes to another command, take `unique_id` from JSON output, for example with `jq -r '.nodes[].unique_id'` for `graph` or `jq -r '.[].unique_id'` for `list`.
 
 ### `list`
 
@@ -410,13 +412,13 @@ dlin list --node-type source                                # sources only
 
 By default, impact reports every downstream node type except tests. A test is the end of a path in dbt: nothing can `ref()` it, so it never leads to another node. Use `--node-type` to choose the types to report, such as `--node-type model,test` or `--node-type test`; it replaces the default. MCP `get_impact` takes the same selection as a `node_types` array. Paths and distances still pass through nodes of any type.
 
-Reports include the effective `node_types`. In JSON, each of `affected_models`, `affected_tests`, and `affected_exposures` is null when its type is outside the selection. `overall_severity` is null when no selected node was reached. Exposure paths are reported only when exposures are selected.
+Reports include the effective `node_types`. In JSON, each of `affected_models`, `affected_tests`, and `affected_exposures` is null when its type is outside the selection. Other types, such as analyses, have no count of their own; count them in `impacted_nodes`. Analyses have low severity, as tests do, because a normal build does not create a relation for them. `overall_severity` is null when no selected node was reached. Exposure paths are reported only when exposures are selected.
 
 ```sh
 $ dlin impact orders
 Impact Analysis: orders
 ==================================================
-Node Types: model, source, seed, snapshot, exposure, semantic_model, metric, saved_query
+Node Types: model, source, seed, snapshot, exposure, semantic_model, metric, saved_query, analysis
 Overall Severity: CRITICAL
 
 Summary:
@@ -455,7 +457,7 @@ dlin impact orders -o json -q > impact.json && jq -e --arg id model.orders '
   length == 1
   and (.[0] | .source_node.unique_id == $id
       and .node_types == ["model", "source", "seed", "snapshot", "exposure",
-                          "semantic_model", "metric", "saved_query"]
+                          "semantic_model", "metric", "saved_query", "analysis"]
       and .proves_no_impact == true)
 ' impact.json
 ```
@@ -482,7 +484,7 @@ dlin impact orders -o json -q \
   length == 1
   and (.[0] | .source_node.unique_id == $id
       and .node_types == ["model", "source", "seed", "snapshot", "exposure",
-                          "semantic_model", "metric", "saved_query"]
+                          "semantic_model", "metric", "saved_query", "analysis"]
       and (.impacted_nodes | length == 0)
       and .policy.acceptable == true)
 ' impact.json

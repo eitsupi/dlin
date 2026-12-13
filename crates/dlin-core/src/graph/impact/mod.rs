@@ -202,7 +202,8 @@ impl ImpactReport {
 pub fn classify_severity(node: &NodeData) -> ImpactSeverity {
     match node.node_type {
         NodeType::Exposure => ImpactSeverity::Critical,
-        NodeType::Test => ImpactSeverity::Low,
+        // A normal build does not create a relation for an analysis.
+        NodeType::Test | NodeType::Analysis => ImpactSeverity::Low,
         NodeType::Model => {
             // Check for mart-like indicators
             let is_mart = node

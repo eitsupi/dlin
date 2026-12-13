@@ -26,7 +26,9 @@ Output formats:
   json             Machine-readable {\"nodes\":[...], \"edges\":[...]} structure
   dot              Graphviz DOT format (pipe to `dot -Tsvg > out.svg`)
   mermaid          Mermaid diagram syntax
-  plain            One node name per line (useful for scripting)
+  plain            One node label per line, in graph order. Labels are not
+                   unique, so do not pipe them to another command; use
+                   unique_id from json instead (see the examples)
   svg              Self-contained SVG file
   html             Interactive HTML with pan/zoom/search
 
@@ -99,6 +101,10 @@ Examples:
   # === Stdin / git integration ===
   git diff --name-only main | dlin graph -o json
 
+  # === Passing nodes to another command ===
+  # Plain labels are not unique (a model and an analysis can share one); pass unique IDs
+  dlin graph orders -d 1 -o json | jq -r '.nodes[].unique_id' | dlin list -o json
+
   # === Data source ===
   dlin graph --source manifest --manifest-path target/manifest.json
 
@@ -127,7 +133,7 @@ pub struct GraphArgs {
     /// Model names to focus on (shows full lineage if omitted)
     /// Focused SQL queries report upstream consumer and project gaps before output filtering.
     /// JSON includes exploration; other formats report gaps on stderr. Absence does not prove completeness.
-    /// Exact unique IDs take precedence. Short names prefer models. Use a unique ID to resolve ambiguity.
+    /// Exact unique IDs take precedence. Short names prefer existing nodes over unresolved references, then models. Use a unique ID to resolve ambiguity.
     pub model: Vec<String>,
 
     /// Path to dbt project directory
@@ -158,7 +164,8 @@ pub struct GraphArgs {
     #[arg(short = 'd', long)]
     pub downstream: Option<usize>,
 
-    /// Output format: ascii (default), dot, json, mermaid, plain, svg, html
+    /// Output format: ascii (default), dot, json, mermaid, plain, svg, html.
+    /// Plain labels are not unique; pass nodes to other commands by unique_id from json
     #[arg(short = 'o', long, default_value = "ascii")]
     pub output: OutputFormat,
 
@@ -182,7 +189,8 @@ All selectors support glob patterns (*, **, ?, []):
         value_delimiter = ',',
         long_help = "\
 Filter output by node type (comma-separated). Default: all types.
-Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query.
+Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query, analysis.
+Unlike `dbt ls`, the default includes analyses.
 
 NOTE: In sql mode, generic tests are inferred from YAML declarations
 with dlin-specific IDs. Use --source manifest for exact dependency resolution."

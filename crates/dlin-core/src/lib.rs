@@ -208,6 +208,20 @@ fn diagnose(what: String) -> Diagnostic {
         };
     }
 
+    // inputs given, but none named a node
+    if what.starts_with("no nodes found for the given inputs:") {
+        return Diagnostic {
+            what,
+            why: Some(
+                "the given paths yielded no node name or ID: paths outside the project's dbt files are ignored, and a models: entry selects only models"
+                    .to_string(),
+            ),
+            hint: Some(
+                "Pass node names, or SQL and YAML files that define nodes of this project. `dlin graph` and `dlin list` without inputs show the whole project".to_string(),
+            ),
+        };
+    }
+
     // unknown JSON field(s)
     if what.starts_with("unknown JSON field(s):") {
         return Diagnostic {

@@ -2,13 +2,24 @@
 source: crates/dlin/tests/integration/cli.rs
 expression: long_help(args)
 ---
-List nodes in the dbt project (lightweight, no edges)
+List nodes in the dbt project (no edges, no depth traversal).
+
+A lightweight alternative to `graph` for enumerating nodes. Outputs one node per line (plain) or a JSON array (json). Useful for getting a quick inventory of models, sources, etc.
+
+When model names are given as positional arguments or via stdin, only those nodes are listed. Without arguments, all nodes are listed.
+
+Plain output: one node per line, its type and label separated by a tab, sorted by type and then label. Labels are not unique, so to pass nodes to another command, use unique_id from JSON output.
+JSON output: array of objects with unique_id, label, node_type, and metadata.
+
+Stdin/pipe support:
+  Accepts model names or file paths on stdin (one per line).
+  SQL paths select a node by unique ID. YAML paths expand to resource names.
 
 Usage: dlin list [OPTIONS] [MODEL]...
 
 Arguments:
   [MODEL]...
-          Model names to list (lists all nodes if omitted) Exact unique IDs take precedence. Short names prefer models. Use a unique ID to resolve ambiguity
+          Model names to list (lists all nodes if omitted) Exact unique IDs take precedence. Short names prefer existing nodes over unresolved references, then models. Use a unique ID to resolve ambiguity
 
 Options:
       --error-format <ERROR_FORMAT>
@@ -59,7 +70,7 @@ Options:
           [env: DLIN_REFRESH_CACHE=]
 
   -o, --output <OUTPUT>
-          Output format: plain (default) or json
+          Output format: plain (default) or json. Plain labels are not unique; pass nodes to other commands by unique_id from json
           
           [default: plain]
           [possible values: plain, json]
@@ -93,7 +104,8 @@ Options:
 
       --node-type <NODE_TYPES>
           Filter output by node type (comma-separated). Default: all types.
-          Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query.
+          Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query, analysis.
+          Unlike `dbt ls`, the default includes analyses.
           
           NOTE: In sql mode, generic tests are inferred from YAML declarations
           with dlin-specific IDs. Use --source manifest for exact dependency resolution.
@@ -179,6 +191,9 @@ Examples:
 
   # Count models (combine with standard tools)
   dlin list --node-type model | wc -l
+
+  # Pass nodes to another command by unique ID (plain labels are not unique)
+  dlin list -s tag:finance -o json | jq -r '.[].unique_id' | dlin impact -o json
 
   # Pipeline: get impacted models, then fetch their SQL
   dlin impact orders -o json | jq -r '.[].impacted_nodes[].unique_id' | dlin list -o json --json-fields unique_id,sql_content

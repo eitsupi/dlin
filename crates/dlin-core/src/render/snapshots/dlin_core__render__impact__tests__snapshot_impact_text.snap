@@ -5,7 +5,7 @@ expression: output
 
 Impact Analysis: stg_orders
 ==================================================
-Node Types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query
+Node Types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query, analysis
 Overall Severity: CRITICAL
 
 Summary:

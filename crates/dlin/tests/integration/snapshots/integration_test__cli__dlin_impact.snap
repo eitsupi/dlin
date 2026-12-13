@@ -3,7 +3,7 @@ source: crates/dlin/tests/integration/cli.rs
 expression: long_help(args)
 ---
 Compute downstream impact analysis for one or more models.
-Exact unique IDs take precedence. Short names prefer models. Use a unique ID to resolve ambiguity.
+Exact unique IDs take precedence. Short names prefer existing nodes over unresolved references, then models. Use a unique ID to resolve ambiguity.
 
 Reports downstream dependents of the selected node types and assigns severity levels:
   Critical  impacts exposures (dashboards, reports)
@@ -118,7 +118,7 @@ Options:
 
       --node-type <NODE_TYPES>
           Select downstream node types (comma-separated). Default: all except test.
-          Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query.
+          Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query, analysis.
 
       --accept-gap <CODE:NAMESPACE>
           Accept the unresolved dependencies with reason CODE that name exactly

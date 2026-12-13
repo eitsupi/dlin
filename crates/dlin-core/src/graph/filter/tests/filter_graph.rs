@@ -387,3 +387,237 @@ fn upstream_exploration_reports_project_scopes_except_manifest_dependencies() {
         }]
     );
 }
+
+#[test]
+fn test_lookup_prefers_model_over_analysis_with_same_name() {
+    for (model_id, analysis_id) in [
+        ("model.orders", "analysis.orders"),
+        ("model.package.orders", "analysis.package.orders"),
+    ] {
+        let mut g = LineageGraph::new();
+        let analysis = g.add_node(make_node(
+            analysis_id,
+            "orders",
+            NodeType::Analysis,
+            None,
+            vec![],
+        ));
+        let model = g.add_node(make_node(model_id, "orders", NodeType::Model, None, vec![]));
+
+        assert_eq!(resolve_node_by_name(&g, "orders").unwrap(), model);
+        assert_eq!(resolve_node_by_name(&g, analysis_id).unwrap(), analysis);
+    }
+}
+
+#[test]
+fn test_lookup_prefers_real_node_over_phantom_with_same_name() {
+    // `ref('report')` cannot resolve to the analysis, so it leaves a phantom.
+    let mut g = LineageGraph::new();
+    let analysis = g.add_node(make_node(
+        "analysis.report",
+        "report",
+        NodeType::Analysis,
+        None,
+        vec![],
+    ));
+    let phantom = g.add_node(make_node(
+        "model.report",
+        "report",
+        NodeType::Phantom,
+        None,
+        vec![],
+    ));
+
+    assert_eq!(resolve_node_by_name(&g, "report").unwrap(), analysis);
+    assert_eq!(resolve_node_by_name(&g, "model.report").unwrap(), phantom);
+}
+
+#[test]
+fn test_lookup_looks_past_a_phantom_alias_for_a_real_node() {
+    // A versioned model without SQL leaves a phantom aliased `model.report`,
+    // which an earlier stage matches than the analysis label.
+    let mut g = LineageGraph::new();
+    let mut versioned = make_node(
+        "model.report.v2",
+        "report.v2",
+        NodeType::Phantom,
+        None,
+        vec![],
+    );
+    versioned.aliases = vec!["model.report".to_string()];
+    let phantom = g.add_node(versioned);
+    let analysis = g.add_node(make_node(
+        "analysis.report",
+        "report",
+        NodeType::Analysis,
+        None,
+        vec![],
+    ));
+
+    assert_eq!(resolve_node_by_name(&g, "report").unwrap(), analysis);
+    assert_eq!(resolve_node_by_name(&g, "model.report").unwrap(), phantom);
+
+    g.remove_node(analysis);
+    assert_eq!(resolve_node_by_name(&g, "report").unwrap(), phantom);
+}
+
+#[test]
+fn test_lookup_keeps_phantoms_at_one_stage_ambiguous() {
+    let mut g = LineageGraph::new();
+    for id in ["model.report.v1", "model.report.v2"] {
+        let mut node = make_node(id, id, NodeType::Phantom, None, vec![]);
+        node.aliases = vec!["model.report".to_string()];
+        g.add_node(node);
+    }
+
+    let error = find_node_by_name(&g, "report").unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<DbtLineageError>(),
+        Some(DbtLineageError::AmbiguousNodeName { candidates, .. })
+            if candidates == &["model.report.v1", "model.report.v2"]
+    ));
+}
+
+#[test]
+fn test_lookup_holds_phantom_stages_until_a_real_node_or_the_end() {
+    let mut g = LineageGraph::new();
+    for id in ["model.report.v1", "model.report.v2"] {
+        let mut node = make_node(id, id, NodeType::Phantom, None, vec![]);
+        node.aliases = vec!["model.report".to_string()];
+        g.add_node(node);
+    }
+    let mut first = make_node(
+        "model.daily.v2",
+        "daily.v2",
+        NodeType::Phantom,
+        None,
+        vec![],
+    );
+    first.aliases = vec!["model.daily".to_string()];
+    let first = g.add_node(first);
+    // A later stage with only phantoms does not replace the first group.
+    g.add_node(make_node(
+        "model.pkg.daily",
+        "daily",
+        NodeType::Phantom,
+        None,
+        vec![],
+    ));
+    assert_eq!(resolve_node_by_name(&g, "daily").unwrap(), first);
+
+    // Several phantoms at an earlier stage are not ambiguous when a later
+    // stage has a real node.
+    let analysis = g.add_node(make_node(
+        "analysis.report",
+        "report",
+        NodeType::Analysis,
+        None,
+        vec![],
+    ));
+    assert_eq!(resolve_node_by_name(&g, "report").unwrap(), analysis);
+}
+
+#[test]
+fn test_model_lookup_considers_only_models() {
+    let mut g = LineageGraph::new();
+    g.add_node(make_node(
+        "analysis.report",
+        "report",
+        NodeType::Analysis,
+        None,
+        vec![],
+    ));
+    g.add_node(make_node(
+        "seed.report",
+        "report",
+        NodeType::Seed,
+        None,
+        vec![],
+    ));
+    assert_eq!(find_model_by_name(&g, "report").unwrap(), None);
+
+    let phantom = g.add_node(make_node(
+        "model.report",
+        "report",
+        NodeType::Phantom,
+        None,
+        vec![],
+    ));
+    g.add_node(make_node(
+        "source.raw.report",
+        "raw.report",
+        NodeType::Phantom,
+        None,
+        vec![],
+    ));
+    assert_eq!(find_model_by_name(&g, "report").unwrap(), Some(phantom));
+
+    let model = g.add_node(make_node(
+        "model.shop.report",
+        "report",
+        NodeType::Model,
+        None,
+        vec![],
+    ));
+    assert_eq!(find_model_by_name(&g, "report").unwrap(), Some(model));
+    assert_eq!(find_model_by_name(&g, "analysis.report").unwrap(), None);
+}
+
+#[test]
+fn test_analyses_shadowed_by_a_model_of_the_same_name() {
+    let mut g = LineageGraph::new();
+    let model = g.add_node(make_node(
+        "model.orders",
+        "orders",
+        NodeType::Model,
+        None,
+        vec![],
+    ));
+    let analysis = g.add_node(make_node(
+        "analysis.orders",
+        "orders",
+        NodeType::Analysis,
+        None,
+        vec![],
+    ));
+    g.add_node(make_node(
+        "seed.orders",
+        "orders",
+        NodeType::Seed,
+        None,
+        vec![],
+    ));
+
+    assert_eq!(
+        analyses_shadowed_by(&g, "orders", model),
+        ["analysis.orders"]
+    );
+    assert!(analyses_shadowed_by(&g, "model.orders", model).is_empty());
+    assert!(analyses_shadowed_by(&g, "orders", analysis).is_empty());
+}
+
+#[test]
+fn test_lookup_keeps_analysis_and_other_real_node_ambiguous() {
+    let mut g = LineageGraph::new();
+    g.add_node(make_node(
+        "analysis.orders_summary",
+        "orders_summary",
+        NodeType::Analysis,
+        None,
+        vec![],
+    ));
+    g.add_node(make_node(
+        "seed.orders_summary",
+        "orders_summary",
+        NodeType::Seed,
+        None,
+        vec![],
+    ));
+
+    let error = find_node_by_name(&g, "orders_summary").unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<DbtLineageError>(),
+        Some(DbtLineageError::AmbiguousNodeName { candidates, .. })
+            if candidates == &["analysis.orders_summary", "seed.orders_summary"]
+    ));
+}

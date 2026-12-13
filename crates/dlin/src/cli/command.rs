@@ -17,17 +17,18 @@ fn parse_impact_node_type(value: &str) -> Result<NodeType, String> {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Visualize dbt model lineage graph
+    // A doc comment here would replace the long help of the arguments.
+    #[command(about = "Visualize dbt model lineage graph")]
     Graph(GraphArgs),
 
-    /// List nodes in the dbt project (lightweight, no edges)
+    #[command(about = "List nodes in the dbt project (lightweight, no edges)")]
     List(ListArgs),
 
     /// Compute downstream impact analysis for a model (with severity scoring)
     #[command(
         long_about = "\
 Compute downstream impact analysis for one or more models.
-Exact unique IDs take precedence. Short names prefer models. Use a unique ID to resolve ambiguity.
+Exact unique IDs take precedence. Short names prefer existing nodes over unresolved references, then models. Use a unique ID to resolve ambiguity.
 
 Reports downstream dependents of the selected node types and assigns severity levels:
   Critical  impacts exposures (dashboards, reports)
@@ -141,7 +142,7 @@ Examples:
             value_delimiter = ',',
             value_parser = parse_impact_node_type,
             long_help = "Select downstream node types (comma-separated). Default: all except test.
-Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query."
+Available types: model, source, seed, snapshot, test, exposure, semantic_model, metric, saved_query, analysis."
         )]
         node_types: Option<Vec<NodeType>>,
 

@@ -85,6 +85,52 @@ fn test_model_not_found() {
 }
 
 #[test]
+fn test_analysis_is_not_a_column_lineage_target() {
+    let mut manifest = make_test_manifest();
+    manifest.nodes.insert(
+        "analysis.proj.stg_orders".to_string(),
+        ManifestNode {
+            package_name: None,
+            unique_id: "analysis.proj.stg_orders".to_string(),
+            name: "stg_orders".to_string(),
+            alias: None,
+            resource_type: "analysis".to_string(),
+            depends_on: DependsOn {
+                nodes: vec!["model.proj.stg_orders".to_string()],
+            },
+            config: ManifestConfig::default(),
+            description: None,
+            path: None,
+            original_file_path: None,
+            columns: indexmap::IndexMap::new(),
+            compiled_code: Some(r#"select order_id from stg_orders"#.to_string()),
+            database: None,
+            schema: None,
+            relation_name: None,
+        },
+    );
+
+    // The bare name still means the model of that name.
+    let result = compute_column_lineage(
+        &manifest,
+        "stg_orders",
+        DlinDialect::Generic,
+        &mut ColumnLineageCache::disabled(),
+    );
+    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    assert_eq!(result.slots().len(), 4);
+
+    let result = compute_column_lineage(
+        &manifest,
+        "analysis.proj.stg_orders",
+        DlinDialect::Generic,
+        &mut ColumnLineageCache::disabled(),
+    );
+    assert_eq!(result.slots().len(), 0);
+    assert!(result.errors[0].what.contains("not found"));
+}
+
+#[test]
 fn test_no_compiled_code() {
     let mut manifest = make_test_manifest();
     // Remove compiled_code from stg_orders

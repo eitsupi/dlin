@@ -460,44 +460,83 @@ fn test_stdin_model_name() {
     );
 }
 
-#[test]
-fn test_stdin_ignores_non_dbt_files() {
+/// Run `dlin <args>` on the fixture with `stdin` piped in.
+fn run_with_stdin(args: &[&str], stdin: &[u8]) -> std::process::Output {
+    use std::io::Write;
     let fixture = super::fixture_dir();
-    let output = Command::new(binary_path())
-        .args([
-            "graph",
-            "--project-dir",
-            fixture.to_str().unwrap(),
-            "--output",
-            "plain",
-            "--upstream",
-            "0",
-            "--downstream",
-            "0",
-        ])
+    let mut child = Command::new(binary_path())
+        .args(args)
+        .args(["--project-dir", fixture.to_str().unwrap()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("Failed to spawn binary");
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().unwrap()
+}
 
-    use std::io::Write;
-    let mut child = output;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"docs/README.md\nsome/config.toml\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+#[test]
+fn test_stdin_selecting_no_node_is_an_error() {
+    // Inputs that select nothing do not fall back to the whole project.
+    for command in [
+        &["graph", "--output", "plain"][..],
+        &["list"][..],
+        &["impact"][..],
+    ] {
+        let output = run_with_stdin(command, b"docs/README.md\nsome/config.toml\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command:?} should fail");
+        assert!(output.stdout.is_empty(), "{command:?}");
+        assert!(
+            stderr
+                .contains("no nodes found for the given inputs: docs/README.md, some/config.toml"),
+            "{command:?}: {stderr}"
+        );
+    }
+}
 
+#[test]
+fn test_stdin_selecting_no_node_reports_a_json_diagnostic() {
+    let output = run_with_stdin(
+        &["impact", "-q", "--error-format", "json"],
+        b"docs/README.md\n",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostic: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(diagnostic["level"], "error");
+    assert_eq!(
+        diagnostic["what"],
+        "no nodes found for the given inputs: docs/README.md"
+    );
+    assert!(diagnostic["why"].is_string());
+    assert!(
+        diagnostic["hint"]
+            .as_str()
+            .unwrap()
+            .contains("`dlin graph` and `dlin list` without inputs")
+    );
+}
+
+#[test]
+fn test_stdin_ignores_non_dbt_files_beside_a_node() {
+    let model = super::fixture_dir().join("models/staging/stg_orders.sql");
+    let stdin = format!("docs/README.md\n{}\n", model.display());
+    let output = run_with_stdin(&["list", "--output", "plain"], stdin.as_bytes());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success());
-    // All inputs were ignored, so with no focus models, full graph is shown
+    assert_eq!(stdout, "model\tstg_orders\n");
+}
+
+#[test]
+fn test_no_input_shows_the_whole_project() {
+    let output = run_with_stdin(&["list", "--output", "plain"], b"");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
     assert!(
-        stdout.contains("stg_orders"),
-        "Should show full graph when all stdin lines are ignored: {}",
-        stdout
+        stdout.contains("stg_orders") && stdout.contains("customers"),
+        "{stdout}"
     );
 }
 
@@ -949,4 +988,135 @@ fn sql_path_selects_the_exact_node_across_cli_commands() {
         "unsupported_materialization"
     );
     assert_eq!(result[2]["errors"][0]["kind"], "model_not_found");
+}
+
+#[test]
+fn bare_name_shared_by_a_model_and_an_analysis_selects_the_model_with_a_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    std::fs::create_dir_all(project.join("analyses")).unwrap();
+    std::fs::write(
+        project.join("dbt_project.yml"),
+        "name: shop\nprofile: shop\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("models/orders.sql"), "select 1 as id").unwrap();
+    std::fs::write(project.join("analyses/orders.sql"), "select 1 as id").unwrap();
+
+    let run = |name: &str| {
+        Command::new(binary_path())
+            .args(["list", name, "--project-dir"])
+            .arg(project)
+            .output()
+            .unwrap()
+    };
+
+    let output = run("orders");
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "model\torders\n");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "'orders' selects model.orders; select an analysis of the same name by its unique ID: analysis.orders"
+        ),
+        "{:?}",
+        output.stderr
+    );
+
+    let output = run("analysis.orders");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "analysis\torders\n"
+    );
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+}
+
+#[test]
+fn bare_name_selects_an_analysis_over_a_versioned_model_without_sql() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    std::fs::create_dir_all(project.join("models")).unwrap();
+    std::fs::create_dir_all(project.join("analyses")).unwrap();
+    std::fs::write(
+        project.join("dbt_project.yml"),
+        "name: shop\nprofile: shop\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("models/schema.yml"),
+        r#"
+models:
+  - name: report
+    latest_version: 2
+    versions:
+      - v: 2
+"#,
+    )
+    .unwrap();
+    std::fs::write(project.join("analyses/report.sql"), "select 1 as id").unwrap();
+
+    let output = Command::new(binary_path())
+        .args(["list", "report", "--project-dir"])
+        .arg(project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "analysis\treport\n"
+    );
+}
+
+#[test]
+fn bare_name_warning_lists_analyses_of_every_package_in_manifest_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest = tmp.path().join("manifest.json");
+    std::fs::write(
+        &manifest,
+        r#"{
+            "metadata": {},
+            "nodes": {
+                "model.shop.orders": {"unique_id":"model.shop.orders","name":"orders","resource_type":"model"},
+                "analysis.shop.orders": {"unique_id":"analysis.shop.orders","name":"orders","resource_type":"analysis"},
+                "analysis.erp.orders": {"unique_id":"analysis.erp.orders","name":"orders","resource_type":"analysis"}
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let run = |name: &str| {
+        Command::new(binary_path())
+            .args([
+                "list",
+                name,
+                "--source",
+                "manifest",
+                "--no-cache",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap()
+    };
+
+    let output = run("orders");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "model\torders\n");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "'orders' selects model.shop.orders; select an analysis of the same name by its unique ID: analysis.erp.orders, analysis.shop.orders"
+        ),
+        "{:?}",
+        output.stderr
+    );
+
+    let output = run("model.shop.orders");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("analysis of the same name"),
+        "{:?}",
+        output.stderr
+    );
 }

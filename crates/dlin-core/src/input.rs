@@ -279,8 +279,16 @@ fn resolve_sql_to_unique_id(
     .into())
 }
 
+/// A resource name defined in a YAML schema file.
+#[derive(Debug)]
+enum YamlName {
+    /// An entry under `models:`, which names a model and nothing else.
+    Model(String),
+    Other(String),
+}
+
 /// Parse a YAML schema file and return source and model names defined in it.
-fn expand_yaml_names(abs_path: &Path) -> Vec<String> {
+fn expand_yaml_names(abs_path: &Path) -> Vec<YamlName> {
     let content = match std::fs::read_to_string(abs_path) {
         Ok(c) => c,
         Err(e) => {
@@ -300,26 +308,27 @@ fn expand_yaml_names(abs_path: &Path) -> Vec<String> {
     let mut names = Vec::new();
     for source in &schema.sources {
         for table in &source.tables {
-            names.push(format!("{}.{}", source.name, table.name));
+            names.push(YamlName::Other(format!("{}.{}", source.name, table.name)));
         }
     }
     for model in &schema.models {
-        names.push(model.name.clone());
+        names.push(YamlName::Model(model.name.clone()));
     }
     for sm in &schema.semantic_models {
-        names.push(format!("semantic_model.{}", sm.name));
+        names.push(YamlName::Other(format!("semantic_model.{}", sm.name)));
     }
     for metric in &schema.metrics {
-        names.push(format!("metric.{}", metric.name));
+        names.push(YamlName::Other(format!("metric.{}", metric.name)));
     }
     for sq in &schema.saved_queries {
-        names.push(format!("saved_query.{}", sq.name));
+        names.push(YamlName::Other(format!("saved_query.{}", sq.name)));
     }
     names
 }
 
 /// Expand SQL paths to unique IDs and YAML paths to resource names for focus
-/// lookup. Return an error when an SQL path matches multiple nodes.
+/// lookup. Return an error when an SQL path matches multiple nodes, or when
+/// there are inputs but none of them selects anything.
 ///
 /// `cwd` is the working directory used to resolve relative file paths (e.g.
 /// paths from `git diff --name-only`).  This may differ from `project_dir`
@@ -347,6 +356,22 @@ pub fn resolve_stdin_inputs(
             }
             InputLine::YamlFile(abs_path) => {
                 for name in expand_yaml_names(&abs_path) {
+                    let name = match name {
+                        YamlName::Model(name) => {
+                            match crate::graph::filter::find_model_by_name(graph, &name)? {
+                                Some(idx) => graph[idx].unique_id.clone(),
+                                None => {
+                                    crate::warn!(
+                                        "no model found for '{}' in {}, skipping.",
+                                        name,
+                                        abs_path.display()
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        YamlName::Other(name) => name,
+                    };
                     if seen.insert(name.clone()) {
                         names.push(name);
                     }
@@ -361,6 +386,11 @@ pub fn resolve_stdin_inputs(
         }
     }
 
+    // Inputs that select nothing must not fall back to the whole project,
+    // which is what no input means.
+    if names.is_empty() && !lines.is_empty() {
+        return Err(DbtLineageError::NoNodesForInputs(lines.to_vec()).into());
+    }
     Ok(names)
 }
 
@@ -598,6 +628,15 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    fn expand_yaml_name_strings(path: &Path) -> Vec<String> {
+        expand_yaml_names(path)
+            .into_iter()
+            .map(|name| match name {
+                YamlName::Model(name) | YamlName::Other(name) => name,
+            })
+            .collect()
+    }
+
     // --- expand_yaml_names tests ---
 
     #[test]
@@ -616,7 +655,7 @@ sources:
         )
         .unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert_eq!(names, vec!["raw.orders", "raw.customers"]);
     }
 
@@ -634,7 +673,7 @@ models:
         )
         .unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert_eq!(names, vec!["stg_orders", "stg_customers"]);
     }
 
@@ -655,7 +694,7 @@ models:
         )
         .unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert_eq!(names, vec!["raw.orders", "stg_orders"]);
     }
 
@@ -680,7 +719,7 @@ saved_queries:
         )
         .unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert!(
             names.contains(&"semantic_model.orders_sm".to_string()),
             "missing semantic_model.orders_sm in {:?}",
@@ -700,7 +739,7 @@ saved_queries:
 
     #[test]
     fn test_expand_yaml_file_not_found() {
-        let names = expand_yaml_names(Path::new("/nonexistent/schema.yml"));
+        let names = expand_yaml_name_strings(Path::new("/nonexistent/schema.yml"));
         assert!(names.is_empty());
     }
 
@@ -710,7 +749,7 @@ saved_queries:
         let yaml_path = tmp.path().join("schema.yml");
         fs::write(&yaml_path, "").unwrap();
 
-        let names = expand_yaml_names(&yaml_path);
+        let names = expand_yaml_name_strings(&yaml_path);
         assert!(names.is_empty());
     }
 
@@ -750,15 +789,129 @@ saved_queries:
     }
 
     #[test]
+    fn test_resolve_stdin_yaml_model_entry_selects_only_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_resolved_paths(tmp.path());
+        fs::create_dir_all(tmp.path().join("models")).unwrap();
+        fs::write(
+            tmp.path().join("models/schema.yml"),
+            r#"
+models:
+  - name: orders
+  - name: daily
+  - name: weekly
+  - name: legacy
+  - name: report
+"#,
+        )
+        .unwrap();
+        let mut graph = LineageGraph::new();
+        graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+        graph.add_node(make_node("analysis.orders", "orders", NodeType::Analysis));
+        let mut daily = make_node("model.daily.v2", "daily_v2", NodeType::Model);
+        daily.aliases = vec!["model.daily".to_string()];
+        graph.add_node(daily);
+        // A declared version whose SQL is missing stays reachable.
+        let mut weekly = make_node("model.weekly.v2", "weekly.v2", NodeType::Phantom);
+        weekly.aliases = vec!["model.weekly".to_string()];
+        graph.add_node(weekly);
+        // So does a model that is gone but still referenced by `ref()`.
+        graph.add_node(make_node("model.legacy", "legacy", NodeType::Phantom));
+        // The model `report` is missing; other resources have its name.
+        graph.add_node(make_node("analysis.report", "report", NodeType::Analysis));
+        graph.add_node(make_node("seed.report", "report", NodeType::Seed));
+
+        let lines = vec!["models/schema.yml".to_string()];
+        let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
+        assert_eq!(
+            result,
+            [
+                "model.orders",
+                "model.daily.v2",
+                "model.weekly.v2",
+                "model.legacy"
+            ]
+        );
+
+        // Skipping the only entry selects nothing rather than everything.
+        fs::write(
+            tmp.path().join("models/schema.yml"),
+            r#"
+models:
+  - name: report
+"#,
+        )
+        .unwrap();
+        let error =
+            resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<DbtLineageError>(),
+            Some(DbtLineageError::NoNodesForInputs(_))
+        ));
+    }
+
+    #[test]
+    fn test_resolve_stdin_yaml_model_entry_in_several_packages_is_ambiguous() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_resolved_paths(tmp.path());
+        fs::create_dir_all(tmp.path().join("models")).unwrap();
+        fs::write(
+            tmp.path().join("models/schema.yml"),
+            r#"
+models:
+  - name: orders
+"#,
+        )
+        .unwrap();
+        let mut graph = LineageGraph::new();
+        for id in ["model.shop.orders", "model.erp.orders"] {
+            let mut node = make_node(id, "orders", NodeType::Model);
+            node.aliases = vec!["model.orders".to_string()];
+            graph.add_node(node);
+        }
+
+        let lines = vec!["models/schema.yml".to_string()];
+        let error =
+            resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<DbtLineageError>(),
+            Some(DbtLineageError::AmbiguousNodeName { candidates, .. })
+                if candidates == &["model.erp.orders", "model.shop.orders"]
+        ));
+    }
+
+    #[test]
     fn test_resolve_stdin_ignores_non_dbt() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = make_resolved_paths(tmp.path());
         let graph = LineageGraph::new();
 
         // Files with path separators and non-dbt extensions are ignored
-        let lines = vec!["docs/README.md".to_string(), "seeds/data.csv".to_string()];
+        let lines = vec![
+            "docs/README.md".to_string(),
+            "seeds/data.csv".to_string(),
+            "stg_orders".to_string(),
+        ];
         let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result, vec!["stg_orders"]);
+    }
+
+    #[test]
+    fn test_resolve_stdin_inputs_selecting_nothing_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_resolved_paths(tmp.path());
+        let graph = LineageGraph::new();
+
+        let lines: Vec<String> = ["docs/README.md", "a/b.md", "c/d.md", "e/f.md"]
+            .map(String::from)
+            .to_vec();
+        let error = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "no nodes found for the given inputs: docs/README.md, a/b.md, c/d.md and 1 more"
+        );
     }
 
     #[test]
@@ -857,7 +1010,7 @@ saved_queries:
         let line = "models/schema.yml";
         match classify_line(line, &paths, tmp.path()) {
             InputLine::YamlFile(abs_path) => {
-                let names = expand_yaml_names(&abs_path);
+                let names = expand_yaml_name_strings(&abs_path);
                 assert_eq!(names, vec!["raw.orders"]);
             }
             other => panic!(
@@ -902,7 +1055,7 @@ saved_queries:
                     }
                 }
                 InputLine::YamlFile(abs) => {
-                    result.extend(expand_yaml_names(&abs));
+                    result.extend(expand_yaml_name_strings(&abs));
                 }
                 InputLine::ModelName(name) => result.push(name),
                 InputLine::Ignore => {}

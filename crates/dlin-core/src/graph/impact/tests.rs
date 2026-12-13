@@ -1130,3 +1130,68 @@ models:
         );
     }
 }
+
+#[test]
+fn test_classify_severity_analysis_is_low_even_in_a_mart_path() {
+    let node = make_node(
+        "analysis.orders_report",
+        "orders_report",
+        NodeType::Analysis,
+        Some("table"),
+        Some("analyses/marts/orders_report.sql"),
+    );
+    assert_eq!(classify_severity(&node), ImpactSeverity::Low);
+}
+
+#[test]
+fn test_impact_on_an_analysis_depends_on_the_selected_types() {
+    let mut g = LineageGraph::new();
+    let model = g.add_node(make_node(
+        "model.orders",
+        "orders",
+        NodeType::Model,
+        Some("table"),
+        Some("models/orders.sql"),
+    ));
+    let analysis = g.add_node(make_node(
+        "analysis.orders_report",
+        "orders_report",
+        NodeType::Analysis,
+        None,
+        Some("analyses/orders_report.sql"),
+    ));
+    g.add_edge(model, analysis, EdgeData::direct(EdgeType::Ref));
+    let build = GraphBuild::from_parts(g, vec![]);
+    let impact = |scope: ImpactScope| compute_impact(&build, model, &scope).unwrap();
+
+    let report = impact(ImpactScope::default());
+    assert_eq!(report.impacted_nodes.len(), 1);
+    assert_eq!(report.impacted_nodes[0].node_type, "analysis");
+    assert_eq!(report.overall_severity, Some(ImpactSeverity::Low));
+    assert_eq!(
+        (
+            report.affected_models,
+            report.affected_tests,
+            report.affected_exposures
+        ),
+        (Some(0), None, Some(0))
+    );
+    assert!(!report.proves_no_impact());
+
+    let report = impact(ImpactScope::new([NodeType::Analysis]).unwrap());
+    assert_eq!(report.impacted_nodes.len(), 1);
+    assert_eq!(
+        (
+            report.affected_models,
+            report.affected_tests,
+            report.affected_exposures
+        ),
+        (None, None, None)
+    );
+    assert!(!report.proves_no_impact());
+
+    let report = impact(ImpactScope::new([NodeType::Model]).unwrap());
+    assert!(report.impacted_nodes.is_empty());
+    assert_eq!(report.overall_severity, None);
+    assert!(report.proves_no_impact());
+}
