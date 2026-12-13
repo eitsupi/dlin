@@ -387,3 +387,49 @@ fn upstream_exploration_reports_project_scopes_except_manifest_dependencies() {
         }]
     );
 }
+
+#[test]
+fn test_lookup_prefers_model_over_analysis_with_same_name() {
+    // Both modes keep analyses as models, with an `analysis.` unique_id.
+    for (model_id, analysis_id) in [
+        ("model.orders", "analysis.orders"),
+        ("model.package.orders", "analysis.package.orders"),
+    ] {
+        let mut g = LineageGraph::new();
+        let analysis = g.add_node(make_node(
+            analysis_id,
+            "orders",
+            NodeType::Model,
+            None,
+            vec![],
+        ));
+        let model = g.add_node(make_node(model_id, "orders", NodeType::Model, None, vec![]));
+
+        assert_eq!(resolve_node_by_name(&g, "orders").unwrap(), model);
+        assert_eq!(resolve_node_by_name(&g, analysis_id).unwrap(), analysis);
+    }
+}
+
+#[test]
+fn test_lookup_finds_analysis_by_bare_name_without_model() {
+    let mut g = LineageGraph::new();
+    let analysis = g.add_node(make_node(
+        "analysis.orders_summary",
+        "orders_summary",
+        NodeType::Model,
+        None,
+        vec![],
+    ));
+    g.add_node(make_node(
+        "seed.orders_summary",
+        "orders_summary",
+        NodeType::Seed,
+        None,
+        vec![],
+    ));
+
+    assert_eq!(
+        resolve_node_by_name(&g, "orders_summary").unwrap(),
+        analysis
+    );
+}
