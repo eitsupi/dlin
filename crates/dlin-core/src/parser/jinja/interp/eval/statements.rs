@@ -91,6 +91,22 @@ impl<'a> Interp<'a> {
     /// chain of macro calls and var templates recurses through `Emit` and
     /// `If`, and its stack frames must not hold the temporaries of every
     /// statement.
+    ///
+    /// Keep this frame small. Enlarging even one match arm can make debug
+    /// builds overflow a 2 MiB thread stack before reaching `MAX_DEPTH` (32).
+    /// Leave headroom for macOS, where these tests have aborted with SIGABRT.
+    ///
+    /// After changing `State` or any arm here, run each of these tests separately
+    /// in the debug unit test binary:
+    /// - `var_template_chains_share_the_recursion_limit`
+    /// - `recursion_through_branches_is_bounded`
+    ///
+    /// Binary-search `RUST_MIN_STACK` (bytes) for the smallest passing stack,
+    /// starting a fresh process for each trial. Compare both results with a
+    /// baseline from the same platform and toolchain.
+    ///
+    /// Recursive macro calls inside `For` take a separate path that has exceeded
+    /// 2 MiB in debug builds. These two tests do not cover it.
     pub(super) fn exec_stmt_inner(&mut self, st: &mut State, stmt: &Stmt) -> Ev<Option<Flow>> {
         if self.proof.is_some() && !Self::proof_statement(stmt) {
             return Err(Signal::ProofRejected);

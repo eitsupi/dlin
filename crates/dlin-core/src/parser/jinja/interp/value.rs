@@ -350,6 +350,10 @@ fn same_obj(a: &Arc<HeapObj>, b: &Arc<HeapObj>) -> bool {
 }
 
 /// The state of one frame on one execution path.
+///
+/// Put new per-path facts in `PathFacts` behind the existing `Arc`. Growing
+/// `State` inline costs stack space for every copy in each recursive frame.
+/// After changing this type, run the stack checks described on `exec_stmt_inner`.
 #[derive(Debug, Clone)]
 pub(crate) struct State {
     pub(crate) scopes: Vec<Scope>,
