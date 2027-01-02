@@ -12,6 +12,9 @@ use crate::graph::dependency::{
 #[derive(Debug, Default)]
 pub struct DiscoveredFiles {
     pub model_sql_files: Vec<PathBuf>,
+    /// Python models. dlin does not read them; they only tell that a model
+    /// missing from the graph may exist.
+    pub model_python_files: Vec<PathBuf>,
     /// SQL files under `analysis-paths`. They become nodes with an
     /// `analysis.` unique_id, which `ref()` does not resolve to.
     pub analysis_sql_files: Vec<PathBuf>,
@@ -66,6 +69,7 @@ struct WalkedFiles {
     sql: Vec<PathBuf>,
     yaml: Vec<PathBuf>,
     csv: Vec<PathBuf>,
+    python: Vec<PathBuf>,
 }
 
 /// Walk all configured paths and collect SQL/YAML files.
@@ -102,6 +106,7 @@ pub fn discover_files(paths: &ResolvedPaths) -> Result<DiscoveredFiles> {
             match setting {
                 PathSetting::ModelPaths => {
                     discovered.model_sql_files.extend(walked.sql);
+                    discovered.model_python_files.extend(walked.python);
                     discovered.yaml_files.extend(walked.yaml);
                 }
                 PathSetting::AnalysisPaths => {
@@ -243,6 +248,7 @@ fn walk_directory(
             match path.extension().and_then(|e| e.to_str()) {
                 Some("yml" | "yaml") => walked.yaml.push(path.to_path_buf()),
                 Some("csv") => walked.csv.push(path.to_path_buf()),
+                Some("py") => walked.python.push(path.to_path_buf()),
                 _ => {}
             }
         }

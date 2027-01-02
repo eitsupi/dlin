@@ -34,6 +34,8 @@ pub(crate) use value::{Causes, ConfigBool};
 use crate::graph::dependency::{
     AnalysisLimit, DependencyReason, ExtractedDependencyReason, ExtractionSite,
 };
+use value::AcceptedCall;
+
 use crate::parser::sql::{RefCall, SourceCall, SqlConfig, recovery};
 use eval::{Interp, Signal};
 use ir::SourceId;
@@ -52,10 +54,12 @@ pub(crate) struct DependencyExtraction {
     pub(crate) sources: Vec<SourceCall>,
     /// Where each of `sources` was first called, by index.
     pub(crate) source_sites: Vec<ExtractionSite>,
+    /// The `sources` called on every path, like `unconditional_refs`.
+    pub(crate) unconditional_sources: Vec<SourceCall>,
     pub(crate) config: SqlConfig,
     /// Sorted and deduplicated.
     pub(crate) reasons: Vec<ExtractedDependencyReason>,
-    /// Whether the model is enabled, when its `config()` calls were
+    /// Whether the resource is enabled, when its `config()` calls were
     /// evaluated for it.
     pub(crate) enabled: Option<SqlEnabled>,
     /// How each ref/source call was treated, checked by the tests.
@@ -63,7 +67,7 @@ pub(crate) struct DependencyExtraction {
     pub(crate) decisions: Vec<Decision>,
 }
 
-/// Whether a model is enabled, as the `enabled` it has before its SQL is
+/// Whether a resource is enabled, as the `enabled` it has before its SQL is
 /// rendered and its `config()` calls tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqlEnabled {
@@ -73,7 +77,19 @@ pub(crate) enum SqlEnabled {
     Unknown(Vec<ExtractedDependencyReason>),
 }
 
-/// Extract the dependencies of a SQL file.
+impl From<ConfigBool> for SqlEnabled {
+    /// The state of a resource without SQL to render.
+    fn from(value: ConfigBool) -> Self {
+        match value {
+            ConfigBool::Known(true) => Self::Enabled,
+            ConfigBool::Known(false) => Self::Disabled,
+            ConfigBool::Unknown(causes) => Self::Unknown(causes.iter().cloned().collect()),
+        }
+    }
+}
+
+/// Extract the dependencies of a template that is not a resource, such as
+/// an expression in YAML.
 pub(crate) fn extract_dependencies(
     sql: &str,
     library: &MacroLibrary,
@@ -82,18 +98,28 @@ pub(crate) fn extract_dependencies(
     extract(sql, library, vars, false, None)
 }
 
-/// The caller identifies a model whose outer output is SQL. With
-/// `enabled`, the model's `enabled` before its SQL is rendered, the
-/// `enabled` of its `config()` calls is evaluated as dbt Fusion does: a
-/// call whose value is false stops rendering, so the calls after it are not
-/// dependencies.
+/// Extract the dependencies of a model or an analysis, whose outer output
+/// is SQL. `enabled` is as for [`extract_resource_dependencies`].
 pub(crate) fn extract_model_dependencies(
     sql: &str,
     library: &MacroLibrary,
     vars: &HashMap<String, serde_json::Value>,
-    enabled: Option<ConfigBool>,
+    enabled: ConfigBool,
 ) -> DependencyExtraction {
-    extract(sql, library, vars, true, enabled)
+    extract(sql, library, vars, true, Some(enabled))
+}
+
+/// Extract the dependencies of another resource defined in SQL. From
+/// `enabled`, its `enabled` before its SQL is rendered, the `enabled` of its
+/// `config()` calls is evaluated as dbt Fusion does: a call whose value is
+/// false stops rendering, so the calls after it are not dependencies.
+pub(crate) fn extract_resource_dependencies(
+    sql: &str,
+    library: &MacroLibrary,
+    vars: &HashMap<String, serde_json::Value>,
+    enabled: ConfigBool,
+) -> DependencyExtraction {
+    extract(sql, library, vars, false, Some(enabled))
 }
 
 fn extract(
@@ -149,17 +175,21 @@ fn extract(
         interp = render(true, true, &[false, true]).0;
     }
     let mut rec = interp.rec;
-    // The refs called on every path that reaches the end of the first
+    // The calls made on every path that reaches the end of the first
     // rendering.
-    let unconditional_refs = match &ends {
-        Some(Ok(Some(end))) => rec
-            .refs
-            .iter()
-            .filter(|call| end.called.contains(*call))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
-    };
+    let mut unconditional_refs = Vec::new();
+    let mut unconditional_sources = Vec::new();
+    if let Some(Ok(Some(end))) = &ends {
+        for call in end.called.iter() {
+            match call {
+                AcceptedCall::Ref(call) => unconditional_refs.push(call.clone()),
+                AcceptedCall::Source(call) => unconditional_sources.push(call.clone()),
+            }
+        }
+        // The order of a set is arbitrary.
+        unconditional_refs.sort_by_key(|call| rec.refs.get_index_of(call));
+        unconditional_sources.sort_by_key(|call| rec.sources.get_index_of(call));
+    }
     if rec.materialized_unknown {
         rec.config.materialized = None;
     }
@@ -169,6 +199,7 @@ fn extract(
         unconditional_refs,
         sources: rec.sources.into_iter().collect(),
         source_sites: rec.source_sites,
+        unconditional_sources,
         config: rec.config,
         reasons: rec.reasons.into_iter().collect(),
         enabled,
@@ -293,6 +324,7 @@ fn recover(sql: &str, line: Option<u32>) -> DependencyExtraction {
             },
         }],
         unconditional_refs: Vec::new(),
+        unconditional_sources: Vec::new(),
         enabled: None,
         decisions: Vec::new(),
     }

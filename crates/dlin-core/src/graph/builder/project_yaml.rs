@@ -13,7 +13,13 @@ fn add_source_nodes(
         for table in &source_def.tables {
             let unique_id = format!("source.{}.{}", source_def.name, table.name);
             let label = format!("{}.{}", source_def.name, table.name);
-            gb.add_node(NodeData {
+            let enabled = gb.enabled.evaluate(
+                NodeType::Source,
+                yaml_path,
+                &[&source_def.name, &table.name],
+                [&source_def.config, &table.config].map(EnabledConfig::value),
+            );
+            let node = NodeData {
                 unique_id,
                 label,
                 node_type: NodeType::Source,
@@ -30,7 +36,8 @@ fn add_source_nodes(
                 // A source has no dependencies.
                 dependency_analysis: DependencyAnalysis::new([]),
                 enablement: None,
-            });
+            };
+            gb.add_unless_disabled(node, yaml_path, enabled.into());
         }
     }
 }
@@ -48,9 +55,14 @@ pub(super) struct YamlModelMeta {
     pub(super) version_enabled: HashMap<String, serde_json::Value>,
 }
 
+/// The `enabled` of the YAML configs of nodes, as written, by kind and name.
+pub(super) type EnabledProperties = HashMap<(NodeType, String), serde_json::Value>;
+
 /// Result of parsing YAML schema files.
 pub(super) struct YamlParseResult {
     pub(super) model_meta: HashMap<String, YamlModelMeta>,
+    /// The `enabled` configs of the other nodes defined in files.
+    pub(super) enabled: EnabledProperties,
     /// Exposures with the relative path of the YAML file defining them.
     pub(super) exposures: Vec<(ExposureDefinition, PathBuf)>,
     /// Each SchemaFile paired with its YAML file relative path (for test node file_path).
@@ -101,6 +113,7 @@ pub(super) fn process_yaml_files(
     skipped: &mut Vec<SkippedInput>,
 ) -> Result<YamlParseResult> {
     let mut model_meta: HashMap<String, YamlModelMeta> = HashMap::new();
+    let mut enabled = EnabledProperties::new();
     let mut exposures: Vec<(ExposureDefinition, PathBuf)> = Vec::new();
     let mut schemas: Vec<(SchemaFile, PathBuf)> = Vec::new();
     let mut stem_to_versioned: HashMap<String, (String, String)> = HashMap::new();
@@ -173,6 +186,26 @@ pub(super) fn process_yaml_files(
             }
         }
 
+        let properties = [
+            (NodeType::Seed, &schema.seeds),
+            (NodeType::Analysis, &schema.analyses),
+            (NodeType::Test, &schema.data_tests),
+            (NodeType::Test, &schema.tests),
+        ]
+        .into_iter()
+        .flat_map(|(kind, entries)| entries.iter().map(move |e| (kind, &e.name, &e.config)))
+        .chain(
+            schema
+                .snapshots
+                .iter()
+                .map(|e| (NodeType::Snapshot, &e.name, &e.config)),
+        );
+        for (kind, name, config) in properties {
+            if let Some(value) = EnabledConfig::value(config) {
+                enabled.insert((kind, name.clone()), value.clone());
+            }
+        }
+
         let relative_path = yaml_path
             .strip_prefix(project_dir)
             .unwrap_or(yaml_path)
@@ -216,6 +249,7 @@ pub(super) fn process_yaml_files(
 
     Ok(YamlParseResult {
         model_meta,
+        enabled,
         exposures,
         schemas,
         stem_to_versioned,

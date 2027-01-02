@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 
@@ -245,40 +245,47 @@ fn is_under_dbt_paths(abs_path: &Path, resolved_paths: &ResolvedPaths) -> bool {
     all_paths.into_iter().any(|dir| abs_path.starts_with(dir))
 }
 
-/// Find the canonical ID of the node identified by an SQL file path.
-fn resolve_sql_to_unique_id(
+/// The canonical IDs of the nodes that an SQL file defines, sorted. Only a
+/// file of snapshots defines several. Nodes of different packages, whose
+/// paths are relative to their own package, can share a path: that is an
+/// error, as the path does not tell which one is meant.
+fn resolve_sql_to_unique_ids(
     abs_path: &Path,
     graph: &LineageGraph,
     project_dir: &Path,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Vec<String>> {
     let abs_path = normalize_path(abs_path);
     let project_dir = normalize_path(project_dir);
     let Ok(relative) = abs_path.strip_prefix(&project_dir) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let relative = relative.to_slash_lossy();
-    let mut matches = graph.node_weights().filter(|node| {
-        node.file_path
-            .as_ref()
-            .is_some_and(|path| path.to_slash_lossy() == relative)
-    });
-    let Some(first) = matches.next() else {
-        return Ok(None);
-    };
-    let Some(second) = matches.next() else {
-        return Ok(Some(first.unique_id.clone()));
-    };
-    let mut candidates: Vec<_> = [first, second]
-        .into_iter()
-        .chain(matches)
-        .map(|node| node.unique_id.clone())
+    let mut nodes: Vec<_> = graph
+        .node_weights()
+        .filter(|node| {
+            node.file_path
+                .as_ref()
+                .is_some_and(|path| path.to_slash_lossy() == relative)
+        })
         .collect();
-    candidates.sort_unstable();
-    Err(DbtLineageError::AmbiguousNodePath {
-        path: relative.into_owned(),
-        candidates,
+    nodes.sort_unstable_by_key(|node| &node.unique_id);
+    let ids: Vec<String> = nodes.iter().map(|node| node.unique_id.clone()).collect();
+    // `snapshot.{package}.{name}` in a manifest, `snapshot.{name}` otherwise.
+    let scope = |id: &str| id.rsplit_once('.').map(|(scope, _)| scope.to_string());
+    let one_file = nodes
+        .iter()
+        .all(|node| node.node_type == NodeType::Snapshot)
+        && ids
+            .windows(2)
+            .all(|pair| scope(&pair[0]) == scope(&pair[1]));
+    if ids.len() > 1 && !one_file {
+        return Err(DbtLineageError::AmbiguousNodePath {
+            path: relative.into_owned(),
+            candidates: ids,
+        }
+        .into());
     }
-    .into())
+    Ok(ids)
 }
 
 /// A resource name defined in a YAML schema file.
@@ -311,7 +318,10 @@ fn expand_yaml_names(abs_path: &Path) -> Vec<YamlName> {
     let mut names = Vec::new();
     for source in &schema.sources {
         for table in &source.tables {
-            names.push(YamlName::Other(format!("{}.{}", source.name, table.name)));
+            names.push(YamlName::OfKind(
+                NodeType::Source,
+                format!("{}.{}", source.name, table.name),
+            ));
         }
     }
     let entries = schema
@@ -358,8 +368,8 @@ fn expand_yaml_names(abs_path: &Path) -> Vec<YamlName> {
 }
 
 /// Expand SQL paths to unique IDs and YAML paths to resource names for focus
-/// lookup. Return an error when an SQL path matches multiple nodes, or when
-/// there are inputs but none of them selects anything.
+/// lookup. Return an error when an SQL path is ambiguous, or when there are
+/// inputs but none of them selects anything.
 ///
 /// `cwd` is the working directory used to resolve relative file paths (e.g.
 /// paths from `git diff --name-only`).  This may differ from `project_dir`
@@ -375,14 +385,15 @@ pub fn resolve_stdin_inputs(
         lines,
         graph,
         &BTreeMap::new(),
+        &BTreeSet::new(),
         resolved_paths,
         project_dir,
         cwd,
     )
 }
 
-/// Like [`resolve_stdin_inputs`], for the graph of a build: a file of a
-/// model the build found disabled is skipped with that reason.
+/// Like [`resolve_stdin_inputs`], for the graph of a build: the nodes the
+/// build found disabled are skipped with that reason.
 pub fn resolve_build_inputs(
     lines: &[String],
     build: &GraphBuild,
@@ -394,6 +405,7 @@ pub fn resolve_build_inputs(
         lines,
         build.graph(),
         build.disabled_files(),
+        build.disabled_ids(),
         resolved_paths,
         project_dir,
         cwd,
@@ -403,7 +415,8 @@ pub fn resolve_build_inputs(
 fn resolve_inputs(
     lines: &[String],
     graph: &LineageGraph,
-    disabled_files: &BTreeMap<String, String>,
+    disabled_files: &BTreeMap<String, BTreeSet<String>>,
+    disabled_ids: &BTreeSet<String>,
     resolved_paths: &ResolvedPaths,
     project_dir: &Path,
     cwd: &Path,
@@ -414,29 +427,43 @@ fn resolve_inputs(
     for line in lines {
         match classify_line(line, resolved_paths, cwd) {
             InputLine::SqlFile(abs_path) => {
-                if let Some(id) = resolve_sql_to_unique_id(&abs_path, graph, project_dir)? {
+                let ids = resolve_sql_to_unique_ids(&abs_path, graph, project_dir)?;
+                let disabled = normalize_path(&abs_path)
+                    .strip_prefix(normalize_path(project_dir))
+                    .ok()
+                    .and_then(|relative| disabled_files.get(relative.to_slash_lossy().as_ref()));
+                // The file can also define nodes that are not disabled.
+                for id in disabled.into_iter().flatten() {
+                    crate::warn!("{} is disabled, skipping it in {}.", id, abs_path.display());
+                }
+                if ids.is_empty() && disabled.is_none() {
+                    crate::warn!("no node found for file {}, skipping.", abs_path.display());
+                }
+                for id in ids {
                     if seen.insert(id.clone()) {
                         names.push(id);
                     }
-                } else if let Some(id) = normalize_path(&abs_path)
-                    .strip_prefix(normalize_path(project_dir))
-                    .ok()
-                    .and_then(|relative| disabled_files.get(relative.to_slash_lossy().as_ref()))
-                {
-                    crate::warn!(
-                        "{} is disabled by its enabled config, skipping {}.",
-                        id,
-                        abs_path.display()
-                    );
-                } else {
-                    crate::warn!("no node found for file {}, skipping.", abs_path.display());
                 }
             }
             InputLine::YamlFile(abs_path) => {
                 for name in expand_yaml_names(&abs_path) {
                     let name = match name {
                         YamlName::OfKind(kind, name) => {
-                            match crate::graph::filter::find_node_of_kind(graph, kind, &name)? {
+                            let found =
+                                crate::graph::filter::find_node_of_kind(graph, kind, &name)?;
+                            // A phantom can stand for a disabled node.
+                            let known =
+                                found.filter(|&idx| graph[idx].node_type != NodeType::Phantom);
+                            let id = format!("{}.{name}", kind.label());
+                            if known.is_none() && disabled_ids.contains(&id) {
+                                crate::warn!(
+                                    "{} is disabled, skipping its entry in {}.",
+                                    id,
+                                    abs_path.display()
+                                );
+                                continue;
+                            }
+                            match found {
                                 Some(idx) => graph[idx].unique_id.clone(),
                                 None => {
                                     crate::warn!(
@@ -683,10 +710,10 @@ mod tests {
         assert!(!is_under_dbt_paths(&abs, &paths));
     }
 
-    // --- resolve_sql_to_unique_id tests ---
+    // --- resolve_sql_to_unique_ids tests ---
 
     #[test]
-    fn test_resolve_sql_to_unique_id_found() {
+    fn test_resolve_sql_to_unique_ids_found() {
         let project_dir = Path::new("/project");
         let mut graph = LineageGraph::new();
         let mut node = make_node("model.stg_orders", "stg_orders", NodeType::Model);
@@ -694,18 +721,46 @@ mod tests {
         graph.add_node(node);
 
         let abs = Path::new("/project/models/staging/stg_orders.sql");
-        let result = resolve_sql_to_unique_id(abs, &graph, project_dir).unwrap();
-        assert_eq!(result, Some("model.stg_orders".to_string()));
+        let result = resolve_sql_to_unique_ids(abs, &graph, project_dir).unwrap();
+        assert_eq!(result, ["model.stg_orders"]);
     }
 
     #[test]
-    fn test_resolve_sql_to_unique_id_not_found() {
+    fn test_resolve_sql_to_unique_ids_not_found() {
         let project_dir = Path::new("/project");
         let graph = LineageGraph::new();
 
         let abs = Path::new("/project/models/nonexistent.sql");
-        let result = resolve_sql_to_unique_id(abs, &graph, project_dir).unwrap();
-        assert_eq!(result, None);
+        let result = resolve_sql_to_unique_ids(abs, &graph, project_dir).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_sql_to_unique_ids_of_several_nodes() {
+        let resolve = |nodes: &[(&str, NodeType)]| {
+            let mut graph = LineageGraph::new();
+            for &(id, kind) in nodes {
+                let mut node = make_node(id, id, kind);
+                node.file_path = Some("x/f.sql".into());
+                graph.add_node(node);
+            }
+            resolve_sql_to_unique_ids(Path::new("/p/x/f.sql"), &graph, Path::new("/p"))
+        };
+        for ids in [
+            ["snapshot.a", "snapshot.b"],
+            ["snapshot.p.a", "snapshot.p.b"],
+        ] {
+            let nodes = [(ids[1], NodeType::Snapshot), (ids[0], NodeType::Snapshot)];
+            assert_eq!(resolve(&nodes).unwrap(), ids);
+        }
+        // Each package has its own file of that path.
+        for (ids, kind) in [
+            (["snapshot.p.a", "snapshot.q.b"], NodeType::Snapshot),
+            (["model.p.f", "model.q.f"], NodeType::Model),
+        ] {
+            let error = resolve(&ids.map(|id| (id, kind))).unwrap_err().to_string();
+            assert!(error.contains("ambiguous node path 'x/f.sql'"), "{error}");
+        }
     }
 
     fn expand_yaml_name_strings(path: &Path) -> Vec<String> {
@@ -1117,8 +1172,8 @@ models:
         let line = "models/staging/stg_orders.sql";
         match classify_line(line, &paths, tmp.path()) {
             InputLine::SqlFile(abs_path) => {
-                let label = resolve_sql_to_unique_id(&abs_path, &graph, tmp.path()).unwrap();
-                assert_eq!(label, Some("model.stg_orders".to_string()));
+                let label = resolve_sql_to_unique_ids(&abs_path, &graph, tmp.path()).unwrap();
+                assert_eq!(label, ["model.stg_orders"]);
             }
             other => panic!("Expected SqlFile, got {:?}", std::mem::discriminant(&other)),
         }
@@ -1200,10 +1255,7 @@ models:
         for line in inputs {
             match classify_line(line, &paths, tmp.path()) {
                 InputLine::SqlFile(abs) => {
-                    if let Some(label) = resolve_sql_to_unique_id(&abs, &graph, tmp.path()).unwrap()
-                    {
-                        result.push(label);
-                    }
+                    result.extend(resolve_sql_to_unique_ids(&abs, &graph, tmp.path()).unwrap());
                 }
                 InputLine::YamlFile(abs) => {
                     result.extend(expand_yaml_name_strings(&abs));
@@ -1242,8 +1294,8 @@ models:
             InputLine::SqlFile(abs_path) => {
                 // abs_path should be tmp/dbt/models/stg_orders.sql
                 // project_dir = dbt_dir = tmp/dbt
-                let label = resolve_sql_to_unique_id(&abs_path, &graph, &dbt_dir).unwrap();
-                assert_eq!(label, Some("model.stg_orders".to_string()));
+                let label = resolve_sql_to_unique_ids(&abs_path, &graph, &dbt_dir).unwrap();
+                assert_eq!(label, ["model.stg_orders"]);
             }
             other => panic!("Expected SqlFile, got {:?}", std::mem::discriminant(&other)),
         }

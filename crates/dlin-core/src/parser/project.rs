@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::graph::dependency::{PathOrigin, PathSetting};
+use crate::graph::types::NodeType;
 use crate::input::normalize_path;
 
 use crate::error::DbtLineageError;
@@ -60,9 +61,24 @@ pub struct DbtProject {
     #[serde(default)]
     pub flags: ProjectFlags,
 
-    /// The raw `models:` configs.
+    // The raw configs of each kind of resource.
     #[serde(default)]
     pub models: serde_json::Value,
+    #[serde(default)]
+    pub seeds: serde_json::Value,
+    #[serde(default)]
+    pub snapshots: serde_json::Value,
+    #[serde(default)]
+    pub sources: serde_json::Value,
+    #[serde(default)]
+    pub analyses: serde_json::Value,
+    #[serde(default)]
+    pub exposures: serde_json::Value,
+    #[serde(default)]
+    pub data_tests: serde_json::Value,
+    /// The former name of `data_tests`. dbt rejects a project with both.
+    #[serde(default)]
+    pub tests: serde_json::Value,
 
     /// The vars dbt renders `dbt_project.yml` with: those of `vars.yml`,
     /// not the `vars:` of the file itself.
@@ -268,13 +284,38 @@ impl DbtProject {
         }
     }
 
-    /// The `models:` configs that apply to the project's own models.
-    pub fn model_configs(&self, project_dir: &Path) -> ModelConfigs {
-        ModelConfigs {
+    /// The resource configs that apply to the project's own nodes.
+    pub fn resource_configs(&self, project_dir: &Path) -> ResourceConfigs {
+        let paths = self.resolve_paths(project_dir);
+        let tests = if self.data_tests.is_null() {
+            &self.tests
+        } else {
+            &self.data_tests
+        };
+        ResourceConfigs {
             project_name: self.name.clone(),
-            tree: self.models.clone(),
             vars: self.render_vars.clone(),
-            model_paths: self.resolve_paths(project_dir).model_paths,
+            trees: [
+                (NodeType::Model, &self.models),
+                (NodeType::Seed, &self.seeds),
+                (NodeType::Snapshot, &self.snapshots),
+                (NodeType::Source, &self.sources),
+                (NodeType::Analysis, &self.analyses),
+                (NodeType::Exposure, &self.exposures),
+                (NodeType::Test, tests),
+            ]
+            .into_iter()
+            .filter(|(_, tree)| !tree.is_null())
+            .map(|(kind, tree)| (kind, tree.clone()))
+            .collect(),
+            roots: [
+                (NodeType::Model, paths.model_paths),
+                (NodeType::Seed, paths.seed_paths),
+                (NodeType::Snapshot, paths.snapshot_paths),
+                (NodeType::Analysis, paths.analysis_paths),
+                (NodeType::Test, paths.test_paths),
+            ]
+            .into(),
         }
     }
 
@@ -472,64 +513,88 @@ fn render_project_native_value(
     )?))
 }
 
-/// The `models:` configs of `dbt_project.yml`, which apply to a model by
-/// its fully qualified name: the project, the directories under its model
-/// path, and its name.
+/// The resource configs of `dbt_project.yml`, such as `models:` and
+/// `seeds:`. They apply to a node by its fully qualified name: the project,
+/// the directories under its resource path, and its name.
 #[derive(Debug, Clone, Default)]
-pub struct ModelConfigs {
+pub struct ResourceConfigs {
     pub project_name: String,
-    pub tree: serde_json::Value,
     /// The vars the configs are rendered with.
     pub vars: HashMap<String, serde_json::Value>,
-    /// Normalised model paths, which the directories are relative to.
-    pub model_paths: Vec<PathBuf>,
+    /// The configs of each kind that has any.
+    pub(crate) trees: HashMap<NodeType, serde_json::Value>,
+    /// Normalised resource paths, which the directories are relative to.
+    pub(crate) roots: Vec<(NodeType, Vec<PathBuf>)>,
 }
 
-impl ModelConfigs {
-    /// The fully qualified name of the model in `sql_path` named `name`,
-    /// followed by `v{version}` for a versioned model.
-    pub(crate) fn fqn(&self, sql_path: &Path, name: &str, version: Option<&str>) -> Vec<String> {
-        let path = normalize_path(sql_path);
-        let mut fqn = vec![self.project_name.clone()];
-        if let Some(relative) = self
-            .model_paths
+impl ResourceConfigs {
+    /// The values of a config key for the node of `kind` that `file`
+    /// defines, from the most general level to the most specific one. The
+    /// directories of a file are followed by `names` in its fully qualified
+    /// name. A YAML file may be under the path of any kind.
+    pub(crate) fn values(
+        &self,
+        kind: NodeType,
+        file: &Path,
+        names: &[&str],
+        key: &str,
+    ) -> Vec<&serde_json::Value> {
+        let Some(tree) = self.trees.get(&kind) else {
+            return Vec::new();
+        };
+        let file = normalize_path(file);
+        let yaml = is_yaml_file(&file);
+        let directories = self
+            .roots
             .iter()
-            .find_map(|root| path.strip_prefix(root).ok())
-            && let Some(parent) = relative.parent()
-        {
-            fqn.extend(
+            .filter(|(root_kind, _)| yaml || *root_kind == kind)
+            .flat_map(|(_, roots)| roots)
+            .find_map(|root| file.strip_prefix(root).ok())
+            .and_then(Path::parent)
+            .map(|parent| {
                 parent
                     .components()
-                    .map(|part| part.as_os_str().to_string_lossy().into_owned()),
-            );
-        }
-        fqn.push(name.to_string());
-        if let Some(version) = version {
-            fqn.push(format!("v{version}"));
-        }
-        fqn
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let fqn: Vec<&str> = std::iter::once(self.project_name.as_str())
+            .chain(directories.iter().map(String::as_str))
+            .chain(names.iter().copied())
+            .collect();
+        config_values(tree, &fqn, key)
     }
+}
 
-    /// The values of a config key, from the most general level of the
-    /// tree to the most specific one that `fqn` reaches. A key is the
-    /// config with a `+` prefix, or without one when its value is not a
-    /// mapping, which would be a directory.
-    pub(crate) fn values<'t>(&'t self, fqn: &[String], key: &str) -> Vec<&'t serde_json::Value> {
-        let plus = format!("+{key}");
-        let mut values = Vec::new();
-        let mut level = Some(&self.tree);
-        let mut parts = fqn.iter();
-        while let Some(node) = level.and_then(serde_json::Value::as_object) {
-            if let Some(value) = node
-                .get(&plus)
-                .or_else(|| node.get(key).filter(|value| !value.is_object()))
-            {
-                values.push(value);
-            }
-            level = parts.next().and_then(|part| node.get(part));
+/// Whether `path` names a YAML file.
+pub(crate) fn is_yaml_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "yml" || extension == "yaml")
+}
+
+/// The values of a config key, from the most general level of the
+/// tree to the most specific one that `fqn` reaches. A key is the
+/// config with a `+` prefix, or without one when its value is not a
+/// mapping, which would be a directory.
+fn config_values<'t>(
+    tree: &'t serde_json::Value,
+    fqn: &[&str],
+    key: &str,
+) -> Vec<&'t serde_json::Value> {
+    let plus = format!("+{key}");
+    let mut values = Vec::new();
+    let mut level = Some(tree);
+    let mut parts = fqn.iter();
+    while let Some(node) = level.and_then(serde_json::Value::as_object) {
+        if let Some(value) = node
+            .get(&plus)
+            .or_else(|| node.get(key).filter(|value| !value.is_object()))
+        {
+            values.push(value);
         }
-        values
+        level = parts.next().and_then(|part| node.get(*part));
     }
+    values
 }
 
 #[derive(Debug)]
