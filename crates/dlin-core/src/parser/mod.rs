@@ -54,10 +54,14 @@ pub fn yaml_from_str<T: DeserializeOwned>(content: &str, location: &str) -> Resu
 fn yaml_options(duplicate_keys: DuplicateKeyPolicy) -> serde_saphyr::Options {
     serde_saphyr::options! {
         budget: serde_saphyr::budget! {
-            // The size of a document and the number of aliases to one anchor
-            // are not limited. What the aliases expand to still is, by
-            // `alias_limits` (a million events) and by the total length of
-            // the scalars, so that a small document cannot exhaust memory.
+            // dbt Fusion reads large generated files and many aliases to one
+            // anchor, which the default limits on their counts reject. An
+            // ordinary document takes memory in proportion to its size, so
+            // these counts are not limited. Two default limits still stop a
+            // small document from expanding without bound: `alias_limits`
+            // allows a million events replayed from aliases, and
+            // `max_total_scalar_bytes` allows 64 MiB of text in the whole
+            // document, counting aliased text each time.
             enforce_alias_anchor_ratio: false,
             max_aliases: usize::MAX,
             max_events: usize::MAX,
@@ -66,7 +70,9 @@ fn yaml_options(duplicate_keys: DuplicateKeyPolicy) -> serde_saphyr::Options {
         duplicate_keys: duplicate_keys,
         // `yes`, `no`, `on`, `off`, `y` and `n` are strings.
         strict_booleans: true,
-        // `007` and `0X1F` are strings.
+        // `007` is a string in Fusion, although the YAML 1.2 Core schema reads
+        // it as the integer 7. `0X1F` is a string in both: only the lowercase
+        // `0x` is a prefix.
         leading_zero_numbers_as_strings: true,
         lowercase_radix_prefixes_only: true,
         // `.nan` and `.inf` have no JSON number, and become null.
