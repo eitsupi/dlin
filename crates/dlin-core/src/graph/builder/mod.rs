@@ -17,7 +17,9 @@ use crate::graph::types::{ExposureInfo, OwnerInfo};
 use crate::parser::columns::extract_select_columns;
 use crate::parser::discovery::{DiscoveredFiles, SkippedInput};
 use crate::parser::jinja::interp::SqlEnabled;
-use crate::parser::jinja::interp::{DependencyExtraction, MacroLibrary, PackageLibrary};
+use crate::parser::jinja::interp::{
+    DependencyExtraction, MacroLibrary, PackageLibrary, SnapshotBlock, snapshot_blocks,
+};
 use crate::parser::project::{ModelConfigs, sql_file_stem};
 use crate::parser::sql::recovery::literal_calls;
 use crate::parser::sql::{RefCall, SourceCall};
@@ -438,9 +440,14 @@ fn file_stem_str(path: &Path) -> String {
     sql_file_stem(path)
 }
 
-/// Dependencies already extracted from model SQL files, so that
-/// `process_sql_edges` does not extract them again.
-type ModelDependencies = HashMap<PathBuf, DependencyExtraction>;
+/// The node of a SQL file, or of a part of one, with the dependencies
+/// extracted from it. [`link_sql_nodes`] adds their edges once every node
+/// they can select exists.
+struct SqlNode {
+    path: PathBuf,
+    idx: NodeIndex,
+    extraction: DependencyExtraction,
+}
 
 /// Result of parallel extraction for a single model or analysis SQL file
 struct ModelExtraction {
@@ -448,12 +455,12 @@ struct ModelExtraction {
     model_name: String,
     /// Whether the file is under `analysis-paths`.
     analysis: bool,
-    extraction: Option<DependencyExtraction>,
+    extraction: DependencyExtraction,
     columns: Vec<String>,
 }
 
 /// Create nodes for model and analysis SQL files (with duplicate detection).
-/// Returns the extracted refs/sources (for `process_sql_edges`).
+/// Returns the nodes with their extracted refs/sources.
 ///
 /// An analysis gets an `analysis.` unique_id, as in a manifest, so that
 /// `ref()` does not resolve to it, and takes no metadata from `models:`
@@ -473,7 +480,7 @@ fn process_model_files(
     stem_to_versioned: &HashMap<String, (String, String)>,
     library: &MacroLibrary,
     model_configs: &ModelConfigs,
-) -> ModelDependencies {
+) -> Result<Vec<SqlNode>> {
     // The `enabled` of a model before its SQL is rendered. An analysis's is
     // not evaluated.
     let enabled_base = |sql_path: &Path| {
@@ -506,7 +513,7 @@ fn process_model_files(
         )
     };
     // Parallel phase: read and extract the files concurrently.
-    let extractions: Vec<ModelExtraction> = files
+    let extractions: Vec<Result<ModelExtraction>> = files
         .model_sql_files
         .iter()
         .map(|path| (path, false))
@@ -514,38 +521,30 @@ fn process_model_files(
         .collect::<Vec<_>>()
         .par_iter()
         .map(|&(sql_path, analysis)| {
-            let sql_bytes = std::fs::read(sql_path).ok();
-            let sql_content = sql_bytes
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok());
-            ModelExtraction {
+            let content = read_file(sql_path)?;
+            Ok(ModelExtraction {
                 sql_path: sql_path.clone(),
                 model_name: file_stem_str(sql_path),
                 analysis,
-                extraction: sql_content.map(|content| {
-                    crate::parser::jinja::interp::extract_model_dependencies(
-                        content,
-                        library,
-                        vars,
-                        (!analysis).then(|| enabled_base(sql_path)),
-                    )
-                }),
-                columns: sql_content.map(extract_select_columns).unwrap_or_default(),
-            }
+                extraction: crate::parser::jinja::interp::extract_model_dependencies(
+                    &content,
+                    library,
+                    vars,
+                    (!analysis).then(|| enabled_base(sql_path)),
+                ),
+                columns: extract_select_columns(&content),
+            })
         })
         .collect();
 
     // Sequential phase: insert nodes into the graph
     let mut model_name_paths: HashMap<(bool, String), std::path::PathBuf> = HashMap::new();
-    let mut dependencies: ModelDependencies = HashMap::new();
+    let mut nodes = Vec::new();
 
     for me in extractions {
-        let enabled = me.extraction.as_ref().and_then(|ext| ext.enabled.clone());
-        let sql_config = me
-            .extraction
-            .as_ref()
-            .map(|ext| ext.config.clone())
-            .unwrap_or_default();
+        let me = me?;
+        let enabled = me.extraction.enabled.clone();
+        let sql_config = me.extraction.config.clone();
 
         // Resolve versioned unique_id and base model name for YAML metadata lookup.
         let (unique_id, label, meta_key) = if me.analysis {
@@ -609,10 +608,6 @@ fn process_model_files(
         }
         model_name_paths.insert(key, me.sql_path.clone());
 
-        if let Some(ext) = me.extraction {
-            dependencies.insert(me.sql_path.clone(), ext);
-        }
-
         let yaml_meta = meta_key.and_then(|key| model_meta.get(key));
 
         let materialization = sql_config
@@ -632,7 +627,7 @@ fn process_model_files(
             _ => me.columns,
         };
 
-        gb.add_node(NodeData {
+        let idx = gb.add_node(NodeData {
             unique_id,
             label,
             node_type: if me.analysis {
@@ -647,167 +642,159 @@ fn process_model_files(
             columns,
             exposure: None,
             aliases: vec![],
-            // Filled in by `process_sql_edges` once its dependencies are
-            // resolved.
+            // Filled in by `link_sql_nodes`.
             dependency_analysis: DependencyAnalysis::new([]),
             enablement,
         });
+        nodes.push(SqlNode {
+            path: me.sql_path,
+            idx,
+            extraction: me.extraction,
+        });
     }
 
-    dependencies
+    Ok(nodes)
 }
 
-/// Create nodes for simple file-based resources (seeds, snapshots)
-fn process_simple_nodes(
-    gb: &mut GraphBuilder,
-    paths: &[std::path::PathBuf],
-    project_dir: &Path,
-    prefix: &str,
-    node_type: NodeType,
-) {
+/// Create nodes for seed files.
+fn process_seed_files(gb: &mut GraphBuilder, paths: &[PathBuf], project_dir: &Path) {
     for path in paths {
         let name = file_stem_str(path);
-        let unique_id = format!("{}.{}", prefix, name);
-        let relative_path = path.strip_prefix(project_dir).unwrap_or(path).to_path_buf();
-
         gb.add_node(NodeData {
-            unique_id,
+            unique_id: format!("seed.{name}"),
             label: name,
-            node_type,
-            file_path: Some(relative_path),
+            node_type: NodeType::Seed,
+            file_path: Some(path.strip_prefix(project_dir).unwrap_or(path).to_path_buf()),
             description: None,
             materialization: None,
             tags: vec![],
             columns: vec![],
             exposure: None,
             aliases: vec![],
-            // A seed has no dependencies. A snapshot's are added by
-            // `process_sql_edges`.
+            // A seed has no dependencies.
             dependency_analysis: DependencyAnalysis::new([]),
             enablement: None,
         });
     }
 }
 
-/// Parse SQL files for ref()/source() calls and add edges.
-/// `model_dependencies` contains the refs/sources already extracted from
-/// model files (by `process_model_files`).
-/// `stem_to_versioned` is used to locate versioned model nodes by SQL file
-/// stem without relying on node_map aliases (which may point to a different
-/// version when `defined_in` uses a base-model name).
-#[allow(clippy::too_many_arguments)]
-fn process_sql_edges(
+/// Create a node for each `{% snapshot %}` block of the snapshot files. As in
+/// dbt, a file without a block defines no snapshot. A file whose blocks
+/// cannot be read keeps one node named after it, since it may define some.
+fn process_snapshot_files(
     gb: &mut GraphBuilder,
-    files: &DiscoveredFiles,
+    paths: &[PathBuf],
     project_dir: &Path,
-    model_dependencies: &ModelDependencies,
-    vars: &HashMap<String, serde_json::Value>,
-    stem_to_versioned: &HashMap<String, (String, String)>,
-    library: &MacroLibrary,
-) -> Result<()> {
-    let all_sql_files: Vec<(&std::path::PathBuf, &str)> = files
-        .model_sql_files
-        .iter()
-        .map(|p| (p, "model"))
-        .chain(files.analysis_sql_files.iter().map(|p| (p, "analysis")))
-        .chain(files.snapshot_sql_files.iter().map(|p| (p, "snapshot")))
-        .chain(files.test_sql_files.iter().map(|p| (p, "test")))
-        .collect();
-
-    // Read and extract the snapshots and singular tests concurrently, as
-    // the models were; the loop below records them in order and reports a
-    // read error where it reaches that file. A snapshot without a node is
-    // skipped there, so it is not read here either.
-    let pending: Vec<&std::path::PathBuf> = all_sql_files
-        .iter()
-        .filter(|(path, file_type)| match *file_type {
-            "model" | "analysis" => false,
-            "test" => true,
-            _ => gb
-                .node_map
-                .contains_key(&format!("{}.{}", file_type, file_stem_str(path))),
-        })
-        .map(|(path, _)| *path)
-        .collect();
-    let mut extracted: HashMap<std::path::PathBuf, Result<DependencyExtraction>> = pending
+) -> Result<Vec<SqlNode>> {
+    let (library, vars) = (gb.library, gb.vars);
+    let files: Vec<Result<Vec<(String, DependencyExtraction)>>> = paths
         .par_iter()
         .map(|path| {
-            let extraction = read_file(path).map(|content| extract_sql(&content, library, vars));
-            ((*path).clone(), extraction)
+            let content = read_file(path)?;
+            let blocks = snapshot_blocks(&content).unwrap_or_else(|_| {
+                vec![SnapshotBlock {
+                    name: file_stem_str(path),
+                    source: content,
+                }]
+            });
+            Ok(blocks
+                .into_iter()
+                .map(|block| {
+                    let extraction = extract_sql(&block.source, library, vars);
+                    (block.name, extraction)
+                })
+                .collect())
         })
         .collect();
-
-    for (sql_path, file_type) in &all_sql_files {
-        let node_name = file_stem_str(sql_path);
-        let node_unique_id = format!("{}.{}", file_type, node_name);
-
-        // For model files, resolve via stem_to_versioned to get the exact versioned
-        // node ID. This avoids the collision where node_map["model.my_model"] already
-        // points to the latest-version alias rather than the file being processed.
-        let lookup_id = if *file_type == "model" {
-            stem_to_versioned
-                .get(&node_name)
-                .map(|(versioned_id, _)| versioned_id.as_str())
-                .unwrap_or(&node_unique_id)
-        } else {
-            &node_unique_id
-        };
-        let is_test = *file_type == "test";
-        // A disabled model has no node, though a phantom may stand for it.
-        if (*file_type == "model" && gb.disabled_files.contains_key(&gb.display_path(sql_path)))
-            || (!is_test && !gb.node_map.contains_key(lookup_id))
-        {
-            continue;
-        }
-
-        // Model files were extracted already, and the others above.
-        let owned;
-        let extraction = match model_dependencies.get(*sql_path) {
-            Some(extraction) => extraction,
-            None => {
-                owned = match extracted.remove(*sql_path) {
-                    Some(extraction) => extraction?,
-                    None => extract_sql(&read_file(sql_path)?, library, vars),
-                };
-                &owned
-            }
-        };
-
-        // Create test nodes on the fly. dbt disables a test that references
-        // a disabled model. A reference under a condition that is not known
-        // keeps the test, and the reference has a `disabled_ref` reason.
-        if is_test {
-            if extraction
-                .unconditional_refs
-                .iter()
-                .any(|call| gb.disabled_target(call).is_some())
-            {
-                continue;
-            }
-            let relative_path = sql_path
-                .strip_prefix(project_dir)
-                .unwrap_or(sql_path)
-                .to_path_buf();
-            gb.add_node(NodeData {
-                unique_id: node_unique_id.clone(),
-                label: node_name.clone(),
-                node_type: NodeType::Test,
-                file_path: Some(relative_path),
+    let mut snapshots = Vec::new();
+    for (path, file) in paths.iter().zip(files) {
+        for (name, extraction) in file? {
+            let idx = gb.add_node(NodeData {
+                unique_id: format!("snapshot.{name}"),
+                label: name,
+                node_type: NodeType::Snapshot,
+                file_path: Some(path.strip_prefix(project_dir).unwrap_or(path).to_path_buf()),
                 description: None,
                 materialization: None,
                 tags: vec![],
                 columns: vec![],
                 exposure: None,
                 aliases: vec![],
-                // Filled in below once its dependencies are resolved.
+                // Filled in by `link_sql_nodes`.
                 dependency_analysis: DependencyAnalysis::new([]),
                 enablement: None,
             });
+            snapshots.push(SqlNode {
+                path: path.clone(),
+                idx,
+                extraction,
+            });
         }
-        let current_idx = gb.node_map[lookup_id];
+    }
+    Ok(snapshots)
+}
 
-        let owner_id = gb.graph[current_idx].unique_id.clone();
-        let path = gb.display_path(sql_path);
+/// Create nodes for the singular tests. Every node they can reference must
+/// exist, and the disabled ones be known.
+fn process_singular_tests(
+    gb: &mut GraphBuilder,
+    paths: &[PathBuf],
+    project_dir: &Path,
+) -> Result<Vec<SqlNode>> {
+    let (library, vars) = (gb.library, gb.vars);
+    let extractions: Vec<Result<DependencyExtraction>> = paths
+        .par_iter()
+        .map(|path| Ok(extract_sql(&read_file(path)?, library, vars)))
+        .collect();
+    let mut nodes = Vec::new();
+    for (path, extraction) in paths.iter().zip(extractions) {
+        let extraction = extraction?;
+        // dbt disables a test that references a disabled model. A reference
+        // under a condition that is not known keeps the test, and the
+        // reference has a `disabled_ref` reason.
+        if extraction
+            .unconditional_refs
+            .iter()
+            .any(|call| gb.disabled_target(call).is_some())
+        {
+            continue;
+        }
+        let name = file_stem_str(path);
+        let idx = gb.add_node(NodeData {
+            unique_id: format!("test.{name}"),
+            label: name,
+            node_type: NodeType::Test,
+            file_path: Some(path.strip_prefix(project_dir).unwrap_or(path).to_path_buf()),
+            description: None,
+            materialization: None,
+            tags: vec![],
+            columns: vec![],
+            exposure: None,
+            aliases: vec![],
+            // Filled in by `link_sql_nodes`.
+            dependency_analysis: DependencyAnalysis::new([]),
+            enablement: None,
+        });
+        nodes.push(SqlNode {
+            path: path.clone(),
+            idx,
+            extraction,
+        });
+    }
+    Ok(nodes)
+}
+
+/// Add the edges of the ref()/source() calls in SQL, and the reasons why
+/// they may be incomplete.
+fn link_sql_nodes(gb: &mut GraphBuilder, nodes: Vec<SqlNode>) {
+    for SqlNode {
+        path,
+        idx,
+        extraction,
+    } in nodes
+    {
+        let owner_id = gb.graph[idx].unique_id.clone();
+        let path = gb.display_path(&path);
         let at = |site: &ExtractionSite| site.clone().at_node(owner_id.clone(), path.clone());
         let mut reasons: Vec<_> = extraction
             .reasons
@@ -817,21 +804,18 @@ fn process_sql_edges(
 
         // Use EdgeType::Test when the target node is a test, so all test
         // relationships render with consistent edge labels/styles.
-        let (ref_edge, source_edge) = if is_test {
-            (EdgeType::Test, EdgeType::Test)
-        } else {
-            (EdgeType::Ref, EdgeType::Source)
+        let (ref_edge, source_edge) = match gb.graph[idx].node_type {
+            NodeType::Test => (EdgeType::Test, EdgeType::Test),
+            _ => (EdgeType::Ref, EdgeType::Source),
         };
         for (call, site) in extraction.refs.iter().zip(&extraction.ref_sites) {
-            gb.link_ref(current_idx, call, at(site), ref_edge, &mut reasons);
+            gb.link_ref(idx, call, at(site), ref_edge, &mut reasons);
         }
         for (call, site) in extraction.sources.iter().zip(&extraction.source_sites) {
-            gb.link_source(current_idx, call, at(site), source_edge, &mut reasons);
+            gb.link_source(idx, call, at(site), source_edge, &mut reasons);
         }
-        gb.add_reasons(current_idx, reasons);
+        gb.add_reasons(idx, reasons);
     }
-
-    Ok(())
 }
 
 /// The dependencies interpreted from a Jinja value written in YAML.
@@ -1470,7 +1454,7 @@ fn build(
     let mut gb = GraphBuilder::new(project_dir, project_name, &library, vars);
 
     let yaml_result = project_yaml::process_yaml_files(&mut gb, files, project_dir, &mut skipped)?;
-    let model_dependencies = process_model_files(
+    let mut sql_nodes = process_model_files(
         &mut gb,
         files,
         project_dir,
@@ -1479,34 +1463,23 @@ fn build(
         &yaml_result.stem_to_versioned,
         &library,
         model_configs,
-    );
+    )?;
     for (unversioned_id, latest_versioned_id) in &yaml_result.version_aliases {
         gb.add_alias(unversioned_id.clone(), latest_versioned_id);
     }
-    process_simple_nodes(
-        &mut gb,
-        &files.seed_files,
-        project_dir,
-        "seed",
-        NodeType::Seed,
-    );
-    process_simple_nodes(
+    process_seed_files(&mut gb, &files.seed_files, project_dir);
+    sql_nodes.extend(process_snapshot_files(
         &mut gb,
         &files.snapshot_sql_files,
         project_dir,
-        "snapshot",
-        NodeType::Snapshot,
-    );
+    )?);
     process_yaml_snapshot_nodes(&mut gb, &yaml_result.snapshot_defs);
-    process_sql_edges(
+    sql_nodes.extend(process_singular_tests(
         &mut gb,
-        files,
+        &files.test_sql_files,
         project_dir,
-        &model_dependencies,
-        vars,
-        &yaml_result.stem_to_versioned,
-        &library,
-    )?;
+    )?);
+    link_sql_nodes(&mut gb, sql_nodes);
     process_exposures(&mut gb, &yaml_result.exposures);
     process_generic_tests(&mut gb, &yaml_result.schemas);
     semantic_layer::process_semantic_layer(

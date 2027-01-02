@@ -25,6 +25,7 @@ pub(crate) mod library;
 mod tests;
 mod value;
 
+pub(crate) use convert::{SnapshotBlock, snapshot_blocks};
 #[allow(unused_imports)]
 pub(crate) use eval::{Decision, DecisionOutcome};
 pub(crate) use library::{MacroLibrary, PackageLibrary};
