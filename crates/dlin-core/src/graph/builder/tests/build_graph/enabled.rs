@@ -89,6 +89,68 @@ fn project_configs_apply_by_directory_and_a_deeper_level_wins() {
     assert_eq!(ids(&build), ["model.b", "model.d"]);
 }
 
+/// A file under several `model-paths` is one model. Its directories are
+/// relative to the first of the paths that holds it, as in dbt Fusion.
+#[test]
+fn project_configs_apply_from_the_first_of_overlapping_paths() {
+    let build = |paths: &str| {
+        let project = format!(
+            "model-paths: {paths}\nmodels: {{p: {{inner: {{+enabled: false}}, deep: {{+enabled: false}}}}}}\n"
+        );
+        build_project(
+            &project,
+            &[
+                A,
+                ("models/inner/b.sql", "select 2"),
+                ("models/inner/deep/c.sql", "select 3"),
+            ],
+        )
+        .1
+    };
+    for paths in [
+        r#"["models", "models/inner"]"#,
+        r#"["models", "models"]"#,
+        r#"["models", "./models"]"#,
+    ] {
+        assert_eq!(ids(&build(paths)), ["model.a"], "{paths}");
+    }
+    assert_eq!(
+        ids(&build(r#"["models/inner", "models"]"#)),
+        ["model.a", "model.b"]
+    );
+}
+
+#[test]
+fn yaml_entries_in_overlapping_paths_are_read_once() {
+    let yaml = r#"
+models: [{name: a, columns: [{name: id, data_tests: [not_null]}]}]
+sources: [{name: raw, tables: [{name: t}]}]
+exposures: [{name: e, type: dashboard, owner: {name: x}, depends_on: ["ref('a')"]}]
+"#;
+    let (_tmp, build) = build_project(
+        "model-paths: [models]\nseed-paths: [models]\nsnapshot-paths: [models/in, models]\n",
+        &[
+            A,
+            ("models/in/s.yml", yaml),
+            // A file of the same name elsewhere is another file.
+            (
+                "models/s.yml",
+                "sources: [{name: raw2, tables: [{name: t}]}]",
+            ),
+        ],
+    );
+    assert_eq!(
+        ids(&build),
+        [
+            "exposure.e",
+            "model.a",
+            "source.raw.t",
+            "source.raw2.t",
+            "test.not_null.a.id",
+        ]
+    );
+}
+
 #[test]
 fn project_configs_are_rendered_without_the_project_vars() {
     // dbt renders `dbt_project.yml` before its own `vars:` are known.
