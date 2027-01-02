@@ -126,8 +126,8 @@ impl Recorder {
 pub(crate) struct TemplateEnd {
     /// Their `enabled` config.
     pub(crate) enabled: PathEnabled,
-    /// The refs called on every one of them.
-    pub(crate) called: Arc<HashSet<RefCall>>,
+    /// The refs and sources called on every one of them.
+    pub(crate) called: Arc<HashSet<AcceptedCall>>,
 }
 
 /// The exits of a block of statements.

@@ -1,18 +1,20 @@
-//! The `enabled` config of the project's models before their SQL is
-//! rendered, as dbt Fusion merges it: the default, then the `models:`
-//! configs of `dbt_project.yml` from the most general to the most specific
-//! level, then the model's YAML config and its version's.
+//! The `enabled` config of the project's nodes before their SQL is
+//! rendered, as dbt Fusion merges it: the default, then the configs of
+//! `dbt_project.yml` for the kind of node, such as `models:`, from the most
+//! general to the most specific level, then the node's YAML configs.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::graph::dependency::{DependencyReason, ExtractionSite};
+use crate::graph::types::NodeType;
 use crate::parser::jinja::interp::{Causes, ConfigBool, MacroLibrary, evaluate_yaml_value};
-use crate::parser::project::ModelConfigs;
+use crate::parser::project::ResourceConfigs;
 
 /// A config value written in YAML, converted to a boolean as dbt Fusion
 /// does: a string is true when it is `true` in any case. Jinja in a string
 /// is rendered first. `None` when the value sets nothing, as null does.
-pub(super) fn yaml_bool(
+fn yaml_bool(
     value: &serde_json::Value,
     library: &MacroLibrary,
     vars: &HashMap<String, serde_json::Value>,
@@ -55,24 +57,41 @@ fn string_bool(text: &str) -> ConfigBool {
     ConfigBool::Known(text.to_lowercase() == "true")
 }
 
-/// The `enabled` of a model before its SQL is rendered: the last of the
-/// values set, or true.
-pub(super) fn merge(layers: impl IntoIterator<Item = Option<ConfigBool>>) -> ConfigBool {
-    layers
-        .into_iter()
-        .flatten()
-        .last()
-        .unwrap_or(ConfigBool::Known(true))
+/// Evaluates the `enabled` of the project's nodes.
+#[derive(Clone, Copy)]
+pub(super) struct Evaluator<'a> {
+    pub(super) configs: &'a ResourceConfigs,
+    /// The project's macros and vars, for the Jinja written in YAML.
+    pub(super) library: &'a MacroLibrary,
+    pub(super) vars: &'a HashMap<String, serde_json::Value>,
 }
 
-/// The `enabled` values that `dbt_project.yml` sets for the model with
-/// the fully qualified name `fqn`, most general first. They are rendered
-/// without the project's macros, as dbt renders the file.
-pub(super) fn project_layers(configs: &ModelConfigs, fqn: &[String]) -> Vec<Option<ConfigBool>> {
-    let library = MacroLibrary::default();
-    configs
-        .values(fqn, "enabled")
-        .into_iter()
-        .map(|value| yaml_bool(value, &library, &configs.vars))
-        .collect()
+impl Evaluator<'_> {
+    /// The `enabled` of a node before its SQL is rendered: the last of the
+    /// values set, or true. `file` and `names` locate the node in the
+    /// project's configs, as [`ResourceConfigs::values`] describes, and
+    /// `yaml` are the values of its YAML configs, most general first.
+    pub(super) fn evaluate<'v>(
+        &self,
+        kind: NodeType,
+        file: &Path,
+        names: &[&str],
+        yaml: impl IntoIterator<Item = Option<&'v serde_json::Value>>,
+    ) -> ConfigBool {
+        // dbt renders `dbt_project.yml` without the project's macros.
+        let no_macros = MacroLibrary::default();
+        let project = self
+            .configs
+            .values(kind, file, names, "enabled")
+            .into_iter()
+            .filter_map(|value| yaml_bool(value, &no_macros, &self.configs.vars));
+        let yaml = yaml
+            .into_iter()
+            .flatten()
+            .filter_map(|value| yaml_bool(value, self.library, self.vars));
+        project
+            .chain(yaml)
+            .last()
+            .unwrap_or(ConfigBool::Known(true))
+    }
 }

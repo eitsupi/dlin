@@ -463,8 +463,8 @@ impl<'a> Interp<'a> {
         match merge_ret_split(normal, flow.ret, split) {
             Some((state, value)) => {
                 st.heap = state.heap;
-                // The refs of an implementation chosen under an assumption
-                // are not called whichever one runs.
+                // The calls of an implementation chosen under an assumption
+                // are not made whichever one runs.
                 if !Arc::ptr_eq(&st.facts, &state.facts) {
                     let called = target
                         .dispatch_assumptions

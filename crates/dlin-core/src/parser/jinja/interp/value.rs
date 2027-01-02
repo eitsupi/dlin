@@ -374,10 +374,10 @@ pub(crate) struct PathFacts {
     /// path. Accepting one again cannot change the dependencies, whatever
     /// the conditions since.
     pub(crate) accepted: Arc<HashSet<AcceptedCall>>,
-    /// The refs called on every way to this point of the path, also in the
+    /// The calls made on every way to this point of the path, also in the
     /// macros it called. Unlike `accepted`, a macro passes them back to its
     /// caller, unless the macro was chosen under a dispatch assumption.
-    pub(crate) called: Arc<HashSet<RefCall>>,
+    pub(crate) called: Arc<HashSet<AcceptedCall>>,
     /// The `enabled` config set on this path, for a model whose `config()`
     /// calls are evaluated.
     pub(crate) enabled: PathEnabled,
@@ -499,9 +499,9 @@ impl State {
     }
 
     /// Record that `call` was called on this path. Bounded as `accepted`.
-    pub(crate) fn record_called(&mut self, call: &RefCall) {
-        if self.facts.called.len() < MAX_ACCEPTED_CALLS && !self.facts.called.contains(call) {
-            Arc::make_mut(&mut self.facts_mut().called).insert(call.clone());
+    pub(crate) fn record_called(&mut self, call: AcceptedCall) {
+        if self.facts.called.len() < MAX_ACCEPTED_CALLS && !self.facts.called.contains(&call) {
+            Arc::make_mut(&mut self.facts_mut().called).insert(call);
         }
     }
 

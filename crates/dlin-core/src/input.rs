@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 
@@ -311,7 +311,10 @@ fn expand_yaml_names(abs_path: &Path) -> Vec<YamlName> {
     let mut names = Vec::new();
     for source in &schema.sources {
         for table in &source.tables {
-            names.push(YamlName::Other(format!("{}.{}", source.name, table.name)));
+            names.push(YamlName::OfKind(
+                NodeType::Source,
+                format!("{}.{}", source.name, table.name),
+            ));
         }
     }
     let entries = schema
@@ -375,14 +378,15 @@ pub fn resolve_stdin_inputs(
         lines,
         graph,
         &BTreeMap::new(),
+        &BTreeSet::new(),
         resolved_paths,
         project_dir,
         cwd,
     )
 }
 
-/// Like [`resolve_stdin_inputs`], for the graph of a build: a file of a
-/// model the build found disabled is skipped with that reason.
+/// Like [`resolve_stdin_inputs`], for the graph of a build: the nodes the
+/// build found disabled are skipped with that reason.
 pub fn resolve_build_inputs(
     lines: &[String],
     build: &GraphBuild,
@@ -394,6 +398,7 @@ pub fn resolve_build_inputs(
         lines,
         build.graph(),
         build.disabled_files(),
+        build.disabled_ids(),
         resolved_paths,
         project_dir,
         cwd,
@@ -404,6 +409,7 @@ fn resolve_inputs(
     lines: &[String],
     graph: &LineageGraph,
     disabled_files: &BTreeMap<String, String>,
+    disabled_ids: &BTreeSet<String>,
     resolved_paths: &ResolvedPaths,
     project_dir: &Path,
     cwd: &Path,
@@ -423,11 +429,7 @@ fn resolve_inputs(
                     .ok()
                     .and_then(|relative| disabled_files.get(relative.to_slash_lossy().as_ref()))
                 {
-                    crate::warn!(
-                        "{} is disabled by its enabled config, skipping {}.",
-                        id,
-                        abs_path.display()
-                    );
+                    crate::warn!("{} is disabled, skipping {}.", id, abs_path.display());
                 } else {
                     crate::warn!("no node found for file {}, skipping.", abs_path.display());
                 }
@@ -436,7 +438,21 @@ fn resolve_inputs(
                 for name in expand_yaml_names(&abs_path) {
                     let name = match name {
                         YamlName::OfKind(kind, name) => {
-                            match crate::graph::filter::find_node_of_kind(graph, kind, &name)? {
+                            let found =
+                                crate::graph::filter::find_node_of_kind(graph, kind, &name)?;
+                            // A phantom can stand for a disabled node.
+                            let known =
+                                found.filter(|&idx| graph[idx].node_type != NodeType::Phantom);
+                            let id = format!("{}.{name}", kind.label());
+                            if known.is_none() && disabled_ids.contains(&id) {
+                                crate::warn!(
+                                    "{} is disabled, skipping its entry in {}.",
+                                    id,
+                                    abs_path.display()
+                                );
+                                continue;
+                            }
+                            match found {
                                 Some(idx) => graph[idx].unique_id.clone(),
                                 None => {
                                     crate::warn!(

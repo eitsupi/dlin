@@ -537,6 +537,11 @@ fn describe(reason: &NodeDependencyReason) -> (String, &'static str, &'static st
             "dbt does not build the target, and fails to parse a project with this reference",
             "check the enabled config of the target, or remove the reference",
         ),
+        R::DisabledSource { source, table, .. } => (
+            format!("source('{source}', '{table}') is disabled"),
+            "dbt does not build a project with this reference",
+            "check the enabled config of the source, or remove the reference",
+        ),
         R::UnresolvedSource { source, table, .. } => (
             format!("source('{source}', '{table}') is not declared"),
             MAY_OMIT,

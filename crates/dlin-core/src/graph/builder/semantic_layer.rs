@@ -70,6 +70,7 @@ pub(super) fn process_semantic_layer(
         if let Some(model_ref) = &sm.model
             && let Some((model_name, version)) = parse_exposure_ref(model_ref)
         {
+            let disabled = gb.disabled_target(&model_name, version.as_deref());
             let dep_idx = gb.get_or_create_phantom_ref(&model_name, version.clone());
             gb.graph
                 .add_edge(dep_idx, sem_idx, EdgeData::direct(EdgeType::Ref));
@@ -86,12 +87,7 @@ pub(super) fn process_semantic_layer(
                 };
                 gb.add_reasons(
                     sem_idx,
-                    [DependencyReason::UnresolvedRef {
-                        name: model_name,
-                        package: None,
-                        version,
-                        at,
-                    }],
+                    [missing_ref(model_name, None, version, disabled, at)],
                 );
             }
         }

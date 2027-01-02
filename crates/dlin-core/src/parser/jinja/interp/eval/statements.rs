@@ -6,7 +6,7 @@ impl<'a> Interp<'a> {
     // ----- statements -----------------------------------------------------
 
     /// Run the template body. Returns the `enabled` config of the paths
-    /// that reach its end and the refs called on every one of them, or
+    /// that reach its end and the calls made on every one of them, or
     /// `None` when every path stopped.
     pub(crate) fn run_template(&mut self, body: &'a [Stmt]) -> Ev<Option<TemplateEnd>> {
         self.template = Some(body);

@@ -1,4 +1,4 @@
-//! The `enabled` config of models, merged from `dbt_project.yml`, YAML and
+//! The `enabled` config of each kind of node, merged from `dbt_project.yml`, YAML and
 //! SQL as dbt Fusion does.
 
 use super::*;
@@ -264,18 +264,6 @@ fn an_unknown_model_keeps_its_tests() {
 }
 
 #[test]
-fn an_analysis_config_is_not_evaluated_yet() {
-    let (_tmp, build) = build_project(
-        "",
-        &[
-            A,
-            ("analyses/report.sql", &b("{{ config(enabled=false) }}")),
-        ],
-    );
-    assert_eq!(ids(&build), ["analysis.report", "model.a"]);
-}
-
-#[test]
 fn a_disabled_model_does_not_hide_an_enabled_one_of_the_same_name() {
     for sql in [
         "select * from {{ ref('a') }}",
@@ -346,4 +334,533 @@ select * from {{ ref('a') }}
             "{test}: {reasons:?}"
         );
     }
+}
+
+/// The unique_ids other than `model.a`, which every project here has.
+fn others(build: &GraphBuild) -> Vec<&str> {
+    ids(build)
+        .into_iter()
+        .filter(|id| *id != "model.a")
+        .collect()
+}
+
+fn built(project: &str, files: &[(&str, &str)]) -> GraphBuild {
+    build_project(project, &[&[A], files].concat()).1
+}
+
+const REF_A: &str = r#"select * from {{ ref('a') }}"#;
+
+#[test]
+fn a_source_table_config_overrides_its_source_and_the_project() {
+    let yaml = r#"sources:
+  - name: raw
+    config: {enabled: false}
+    tables:
+      - name: t
+        config: {enabled: true}
+      - name: u
+  - name: text
+    config: {enabled: "False"}
+    tables: [name: t]
+  - name: var
+    config: {enabled: "{{ var('x', false) }}"}
+    tables: [name: t]
+"#;
+    let build = built("", &[("models/s/src.yml", yaml)]);
+    assert_eq!(others(&build), ["source.raw.t"]);
+    assert!(build.disabled_ids().contains("source.raw.u"));
+    assert!(build.disabled_files().is_empty());
+
+    let yaml = r#"sources:
+  - name: raw
+    tables:
+      - name: t
+      - name: u
+        config: {enabled: true}
+      - name: w
+"#;
+    let project = r#"sources:
+  p:
+    s:
+      raw:
+        +enabled: false
+        w:
+          +enabled: true
+"#;
+    let build = built(project, &[("models/s/src.yml", yaml)]);
+    assert_eq!(others(&build), ["source.raw.u", "source.raw.w"]);
+}
+
+#[test]
+fn references_to_a_disabled_source_are_told_apart_and_its_tests_are_left_out() {
+    let yaml = r#"sources:
+  - name: raw
+    config: {enabled: false}
+    tables:
+      - name: u
+        columns:
+          - name: id
+            data_tests: [not_null]
+"#;
+    let build = built(
+        "",
+        &[
+            ("models/src.yml", yaml),
+            ("models/b.sql", "select * from {{ source('raw', 'u') }}"),
+            ("tests/check.sql", "select * from {{ source('raw', 'u') }}"),
+            (
+                "tests/maybe.sql",
+                r#"{% if target.name == 'x' %}select * from {{ source('raw', 'u') }}{% endif %}"#,
+            ),
+        ],
+    );
+    assert_eq!(others(&build), ["model.b", "test.maybe"]);
+    assert!(matches!(
+        node(&build, "model.b").dependency_analysis.unresolved(),
+        [DependencyReason::DisabledSource { source, table, .. }]
+            if source == "raw" && table == "u"
+    ));
+    assert!(
+        node(&build, "test.maybe")
+            .dependency_analysis
+            .unresolved()
+            .iter()
+            .any(|reason| matches!(reason, DependencyReason::DisabledSource { .. }))
+    );
+}
+
+#[test]
+fn seed_configs_come_from_the_project_and_yaml() {
+    let seeds = [
+        ("seeds/d/tiny.csv", "id\n1\n"),
+        ("seeds/big.csv", "id\n1\n"),
+    ];
+    let yaml = r#"seeds:
+  - name: big
+    config: {enabled: true}
+"#;
+    for (project, yaml, expected) in [
+        ("", "", vec!["seed.big", "seed.tiny"]),
+        (
+            "seeds:\n  p:\n    d:\n      +enabled: false\n",
+            "",
+            vec!["seed.big"],
+        ),
+        ("seeds:\n  +enabled: false\n", yaml, vec!["seed.big"]),
+        (
+            "seeds:\n  p:\n    +enabled: false\n    d:\n      tiny:\n        +enabled: true\n",
+            "",
+            vec!["seed.tiny"],
+        ),
+        // `models:` does not apply to seeds.
+        (
+            "models:\n  +enabled: true\n",
+            "",
+            vec!["seed.big", "seed.tiny"],
+        ),
+    ] {
+        let build = built(project, &[&seeds[..], &[("seeds/p.yml", yaml)]].concat());
+        assert_eq!(others(&build), expected, "{project}");
+    }
+}
+
+#[test]
+fn a_ref_to_a_disabled_seed_or_snapshot_names_it() {
+    let yaml = r#"seeds:
+  - name: tiny
+    config: {enabled: false}
+"#;
+    let snapshot = r#"{% snapshot snap %}{{ config(enabled=false) }} select 1{% endsnapshot %}"#;
+    let files = [
+        ("seeds/tiny.csv", "id\n1\n"),
+        ("seeds/p.yml", yaml),
+        ("snapshots/f.sql", snapshot),
+        ("models/b.sql", "select * from {{ ref('tiny') }}"),
+        ("models/c.sql", "select * from {{ ref('snap') }}"),
+        // The phantom of the first consumer does not hide the seed.
+        ("models/d.sql", "select * from {{ ref('tiny') }}"),
+        ("tests/check.sql", "select * from {{ ref('tiny') }}"),
+    ];
+    let build = built("", &files);
+    assert_eq!(others(&build), ["model.b", "model.c", "model.d"]);
+    for (consumer, disabled) in [
+        ("model.b", "seed.tiny"),
+        ("model.c", "snapshot.snap"),
+        ("model.d", "seed.tiny"),
+    ] {
+        assert!(matches!(
+            node(&build, consumer).dependency_analysis.unresolved(),
+            [DependencyReason::DisabledRef { target, .. }] if target == disabled
+        ));
+    }
+    assert_eq!(
+        build.disabled_files().get("snapshots/f.sql").unwrap(),
+        "snapshot.snap"
+    );
+
+    // An enabled model of the same name is the target.
+    let build = built(
+        "",
+        &[&files[..], &[("models/tiny.sql", "select 1")]].concat(),
+    );
+    assert!(
+        node(&build, "model.b")
+            .dependency_analysis
+            .unresolved()
+            .is_empty()
+    );
+}
+
+#[test]
+fn snapshot_configs_come_from_the_project_yaml_and_sql() {
+    let block = |name: &str, config: &str| {
+        format!(
+            r#"{{% snapshot {name} %}}{{{{ config(unique_key='id'{config}) }}}} {REF_A}{{% endsnapshot %}}"#
+        )
+    };
+    let plain = block("s1", "");
+    let yaml = r#"snapshots:
+  - name: s2
+    relation: ref('a')
+"#;
+    let yaml_disabled = r#"snapshots:
+  - name: s1
+    config: {enabled: false}
+  - name: s2
+    relation: ref('a')
+    config: {enabled: false}
+"#;
+    // A snapshot in SQL has its file's name in its configs' path.
+    let project = "snapshots:\n  p:\n    d:\n      f:\n        +enabled: false\n";
+    let two = block("s1", ", enabled=false") + "\n" + &block("s2", "");
+    for (project, sql, yaml, expected) in [
+        ("", &plain, yaml, vec!["snapshot.s1", "snapshot.s2"]),
+        (project, &plain, yaml, vec!["snapshot.s2"]),
+        (
+            "snapshots:\n  p:\n    d:\n      s2:\n        +enabled: false\n",
+            &plain,
+            yaml,
+            vec!["snapshot.s1"],
+        ),
+        ("", &plain, yaml_disabled, vec![]),
+        // The YAML entry of a disabled SQL snapshot defines no other one.
+        ("", &two, yaml, vec!["snapshot.s2"]),
+        (
+            "",
+            &block("s1", ", enabled=true"),
+            yaml_disabled,
+            vec!["snapshot.s1"],
+        ),
+    ] {
+        let build = built(
+            project,
+            &[("snapshots/d/f.sql", sql), ("snapshots/d/p.yml", yaml)],
+        );
+        assert_eq!(others(&build), expected, "{project} {sql} {yaml}");
+    }
+    let only_entry = "snapshots:\n  - name: s1\n    description: x\n";
+    let build = built(
+        "",
+        &[
+            ("snapshots/f.sql", &block("s1", ", enabled=false")),
+            ("snapshots/p.yml", only_entry),
+        ],
+    );
+    assert!(others(&build).is_empty());
+}
+
+#[test]
+fn analysis_configs_come_from_the_project_yaml_and_sql() {
+    let yaml = r#"analyses:
+  - name: r
+    config: {enabled: false}
+"#;
+    let on = format!("{{{{ config(enabled=true) }}}}{REF_A}");
+    let off = format!("{{{{ config(enabled=false) }}}}{REF_A}");
+    for (project, sql, yaml, expected) in [
+        ("", off.as_str(), "", vec![]),
+        ("", REF_A, yaml, vec![]),
+        ("", on.as_str(), yaml, vec!["analysis.r"]),
+        (
+            "analyses:\n  p:\n    d:\n      +enabled: false\n",
+            REF_A,
+            "",
+            vec![],
+        ),
+        (
+            "models:\n  p:\n    d:\n      +enabled: false\n",
+            REF_A,
+            "",
+            vec!["analysis.r"],
+        ),
+    ] {
+        let build = built(
+            project,
+            &[("analyses/d/r.sql", sql), ("analyses/p.yml", yaml)],
+        );
+        assert_eq!(others(&build), expected, "{project} {sql} {yaml}");
+    }
+}
+
+fn exposure(depends_on: &str, rest: &str) -> String {
+    format!(
+        "exposures:\n  - name: dash\n    type: dashboard\n    owner: {{name: T}}\n    depends_on: {depends_on}\n{rest}"
+    )
+}
+
+#[test]
+fn exposure_configs_come_from_the_project_and_yaml() {
+    let project_off = "exposures:\n  p:\n    d:\n      dash:\n        +enabled: false\n";
+    for (project, rest, expected) in [
+        ("", "", vec!["exposure.dash"]),
+        ("", "    config: {enabled: false}\n", vec![]),
+        // Only the config is read.
+        ("", "    enabled: false\n", vec!["exposure.dash"]),
+        (project_off, "", vec![]),
+        (
+            project_off,
+            "    config: {enabled: true}\n",
+            vec!["exposure.dash"],
+        ),
+    ] {
+        let yaml = exposure(r#"["ref('a')"]"#, rest);
+        let build = built(project, &[("models/d/e.yml", &yaml)]);
+        assert_eq!(others(&build), expected, "{project} {rest}");
+    }
+}
+
+#[test]
+fn an_exposure_of_a_disabled_or_missing_node_is_left_out() {
+    let off = "{{ config(enabled=false) }} select 1";
+    let yaml = r#"sources:
+  - name: raw
+    config: {enabled: false}
+    tables: [name: t]
+seeds:
+  - name: tiny
+    config: {enabled: false}
+models:
+  - name: b
+    latest_version: 2
+    versions: [v: 1, v: 2]
+"#;
+    let files = [
+        ("models/p.yml", yaml),
+        ("models/off.sql", off),
+        ("models/b_v1.sql", "select 1"),
+        ("models/b_v2.sql", off),
+        ("seeds/tiny.csv", "id\n1\n"),
+    ];
+    for (target, kept) in [
+        ("ref('off')", false),
+        ("ref('p', 'off')", false),
+        ("ref('tiny')", false),
+        ("ref('b')", false),
+        ("ref('b', v=1)", true),
+        ("ref('b', v=3)", false),
+        ("source('raw', 't')", false),
+        ("ref('nope')", false),
+        ("source('x', 'y')", false),
+        // dlin does not read the nodes of another package.
+        ("ref('other', 'nope')", true),
+    ] {
+        let yaml = exposure(&format!(r#"["ref('a')", "{target}"]"#), "");
+        let build = built("", &[&files[..], &[("models/e.yml", &yaml)]].concat());
+        assert_eq!(ids(&build).contains(&"exposure.dash"), kept, "{target}");
+    }
+}
+
+#[test]
+fn an_exposure_is_kept_when_dbt_may_keep_it() {
+    let exposure = exposure(
+        r#"["ref('off') if target.name == 'dev' else ref('a')", "ref('nope')"]"#,
+        "",
+    );
+    let files = [
+        ("models/off.sql", "{{ config(enabled=false) }} select 1"),
+        ("models/e.yml", exposure.as_str()),
+    ];
+    assert!(!ids(&built("", &files)).contains(&"exposure.dash"));
+    // Each of these can define `nope`.
+    for (path, content) in [
+        ("models/nope.py", "def model(dbt, session): ..."),
+        (
+            "packages.yml",
+            "packages:\n  - package: x/y\n    version: 1.0.0\n",
+        ),
+        ("models/broken.yml", "models: {"),
+    ] {
+        let build = built("", &[&files[..], &[(path, content)]].concat());
+        let codes: Vec<_> = node(&build, "exposure.dash")
+            .dependency_analysis
+            .unresolved()
+            .iter()
+            .map(|reason| reason.code())
+            .collect();
+        assert!(codes.contains(&"disabled_ref"), "{path}: {codes:?}");
+        assert!(
+            codes.contains(&"dependency_target_missing"),
+            "{path}: {codes:?}"
+        );
+    }
+}
+
+#[test]
+fn test_configs_come_from_the_project_and_the_test() {
+    let yaml = |tests: &str| {
+        format!(
+            "models:\n  - name: a\n    columns:\n      - name: id\n        data_tests:\n{tests}"
+        )
+    };
+    for (project, tests, expected) in [
+        (
+            "",
+            r#"          - not_null: {config: {enabled: false}}
+          - unique
+"#,
+            vec!["test.unique.a.id"],
+        ),
+        (
+            "",
+            r#"          - not_null: {enabled: false}
+          - unique: {config: {enabled: "{{ var('x', false) }}"}}
+          - {name: nn, test_name: not_null, config: {enabled: false}}
+"#,
+            vec![],
+        ),
+        (
+            "data_tests:\n  +enabled: false\n",
+            r#"          - not_null
+          - unique: {config: {enabled: true}}
+"#,
+            vec!["test.unique.a.id"],
+        ),
+        // The former key, and the names dbt gives the tests.
+        (
+            r#"tests:
+  p:
+    d:
+      not_null_a_id:
+        +enabled: false
+      uu:
+        +enabled: false
+"#,
+            r#"          - not_null
+          - unique: {name: uu}
+          - unique
+"#,
+            vec!["test.unique.a.id"],
+        ),
+    ] {
+        let build = built(project, &[("models/d/m.yml", &yaml(tests))]);
+        assert_eq!(others(&build), expected, "{project} {tests}");
+    }
+
+    let source = r#"sources:
+  - name: raw
+    tables:
+      - name: t
+        columns:
+          - name: id
+            data_tests: [not_null, unique]
+"#;
+    let build = built(
+        "data_tests:\n  p:\n    source_not_null_raw_t_id:\n      +enabled: false\n",
+        &[("models/s.yml", source)],
+    );
+    assert_eq!(others(&build), ["source.raw.t", "test.unique.raw.t.id"]);
+}
+
+#[test]
+fn singular_test_configs_come_from_the_project_yaml_and_sql() {
+    let yaml = r#"data_tests:
+  - name: by_yaml
+    config: {enabled: false}
+"#;
+    let build = built(
+        "data_tests:\n  p:\n    e:\n      +enabled: false\n",
+        &[
+            ("tests/by_yaml.sql", REF_A),
+            ("tests/p.yml", yaml),
+            (
+                "tests/by_sql.sql",
+                r#"{{ config(enabled=false) }} select * from {{ ref('a') }}"#,
+            ),
+            ("tests/e/by_project.sql", REF_A),
+            ("tests/kept.sql", REF_A),
+        ],
+    );
+    assert_eq!(others(&build), ["test.kept"]);
+}
+
+#[test]
+fn an_unknown_config_keeps_nodes_of_every_kind() {
+    let sql = r#"{{ config(enabled=var('flag')) }} select * from {{ ref('a') }}"#;
+    let snapshot = format!("{{% snapshot snap %}}{sql}{{% endsnapshot %}}");
+    let yaml = r#"sources:
+  - name: raw
+    tables:
+      - name: t
+        config: {enabled: "{{ var('flag') }}"}
+seeds:
+  - name: tiny
+    config: {enabled: "{{ var('flag') }}"}
+models:
+  - name: a
+    data_tests:
+      - some_test: {config: {enabled: "{{ var('flag') }}"}}
+"#;
+    let exposure = exposure(
+        r#"["ref('a')"]"#,
+        r#"    config: {enabled: "{{ var('flag') }}"}"#,
+    );
+    let build = built(
+        "",
+        &[
+            ("analyses/r.sql", sql),
+            ("tests/check.sql", sql),
+            ("snapshots/f.sql", &snapshot),
+            ("seeds/tiny.csv", "id\n1\n"),
+            ("models/p.yml", yaml),
+            ("models/e.yml", &exposure),
+        ],
+    );
+    let expected = [
+        ("analysis.r", "analyses/r.sql"),
+        ("exposure.dash", "models/e.yml"),
+        ("seed.tiny", "seeds/tiny.csv"),
+        ("snapshot.snap", "snapshots/f.sql"),
+        ("source.raw.t", "models/p.yml"),
+        ("test.check", "tests/check.sql"),
+        ("test.some_test.a", "models/p.yml"),
+    ];
+    assert_eq!(others(&build), expected.map(|(id, _)| id));
+    for (id, path) in expected {
+        let Some(Enablement::Unknown { reasons }) = &node(&build, id).enablement else {
+            panic!("{id} is not unknown");
+        };
+        assert_eq!(reasons[0].code(), "unresolved_var", "{id}");
+        assert_eq!(reasons[0].at().unwrap().path, path, "{id}");
+    }
+}
+
+#[test]
+fn a_semantic_model_of_a_disabled_model_says_so() {
+    let build = built(
+        "",
+        &[
+            ("models/b.sql", "{{ config(enabled=false) }} select 1"),
+            (
+                "models/s.yml",
+                "semantic_models:\n  - name: sm\n    model: ref('b')\n",
+            ),
+        ],
+    );
+    assert!(
+        node(&build, "semantic_model.sm")
+            .dependency_analysis
+            .unresolved()
+            .iter()
+            .any(|reason| reason.code() == "disabled_ref")
+    );
 }

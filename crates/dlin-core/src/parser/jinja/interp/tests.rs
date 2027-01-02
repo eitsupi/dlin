@@ -2989,7 +2989,7 @@ fn model_sql_dispatch_proves_timezone_with_var_and_delegated_implementations() {
         r#"select {{ dbt_date.convert('created_at') }}"#,
         r#"select {{ dbt_date.convert('cast(created_at as ' ~ dbt.type_timestamp() ~ ')', 'UTC') }}"#,
     ] {
-        let result = extract_model_dependencies(model, &macros, &vars, None);
+        let result = extract_model_dependencies(model, &macros, &vars, ConfigBool::Known(true));
         assert_eq!(codes(&result), ["bundled_macro"], "{:?}", result.reasons);
         assert_eq!(
             result
@@ -3017,7 +3017,7 @@ fn model_sql_dispatch_proves_timezone_with_var_and_delegated_implementations() {
             r#"{{ dbt_date.convert('created_at') }}"#,
             &macros,
             &vars,
-            None,
+            ConfigBool::Known(true),
         );
         assert!(
             codes(&result).contains(&"unsupported_dispatch"),
@@ -3028,7 +3028,7 @@ fn model_sql_dispatch_proves_timezone_with_var_and_delegated_implementations() {
             r#"{{ dbt_date.convert('created_at', 'UTC') }}"#,
             &macros,
             &vars,
-            None,
+            ConfigBool::Known(true),
         );
         assert_eq!(
             codes(&result),
@@ -3049,7 +3049,7 @@ fn model_sql_dispatch_keeps_argument_edges_and_requires_an_output_sink() {
     .with_resolution(&root_macro_resolution(), false);
     let vars = HashMap::new();
     let sql = r#"select {{ aggregate(ref('upstream')) }}"#;
-    let result = extract_model_dependencies(sql, &macros, &vars, None);
+    let result = extract_model_dependencies(sql, &macros, &vars, ConfigBool::Known(true));
     assert_eq!(ref_names(&result), ["upstream"]);
     assert!(result.reasons.is_empty(), "{:?}", result.reasons);
     assert_eq!(
@@ -3057,8 +3057,12 @@ fn model_sql_dispatch_keeps_argument_edges_and_requires_an_output_sink() {
         ["unsupported_dispatch"]
     );
 
-    let result =
-        extract_model_dependencies("{{ aggregate(dbt.type_string()) }}", &macros, &vars, None);
+    let result = extract_model_dependencies(
+        "{{ aggregate(dbt.type_string()) }}",
+        &macros,
+        &vars,
+        ConfigBool::Known(true),
+    );
     assert!(
         matches!(&result.reasons[..], [DependencyReason::BundledMacro { at, .. }] if at.expr.as_deref() == Some("dbt.type_string()"))
     );
@@ -3075,7 +3079,7 @@ fn model_sql_dispatch_keeps_argument_edges_and_requires_an_output_sink() {
         r#"{{ aggregate(target.name) }}"#,
         r#"{% set earlier = aggregate('ignored') %}{{ aggregate('id') }}"#,
     ] {
-        let result = extract_model_dependencies(sql, &macros, &vars, None);
+        let result = extract_model_dependencies(sql, &macros, &vars, ConfigBool::Known(true));
         assert!(
             codes(&result).contains(&"unsupported_dispatch"),
             "{sql}: {:?}",
@@ -3117,7 +3121,8 @@ fn model_sql_dispatch_rejects_candidate_effects_and_failed_paths() {
 "#
         );
         let macros = library(&[&definitions]).with_resolution(&root_macro_resolution(), false);
-        let result = extract_model_dependencies(model, &macros, &HashMap::new(), None);
+        let result =
+            extract_model_dependencies(model, &macros, &HashMap::new(), ConfigBool::Known(true));
         assert_eq!(ref_names(&result), ["argument"], "{candidate}");
         assert!(result.sources.is_empty(), "{candidate}");
         assert!(
@@ -3152,7 +3157,8 @@ fn sql_proof_requires_a_safe_fallback_and_covers_unlisted_prefixes() {
         ("{% macro default__choose() %}ok{% endmacro %}", vec![]),
     ] {
         let macros = library(&[&overrides, extra]).with_resolution(&root_macro_resolution(), false);
-        let result = extract_model_dependencies(sql, &macros, &HashMap::new(), None);
+        let result =
+            extract_model_dependencies(sql, &macros, &HashMap::new(), ConfigBool::Known(true));
         assert_eq!(codes(&result), expected, "{extra}");
         assert!(result.refs.is_empty());
     }
@@ -3173,7 +3179,8 @@ fn sql_proof_keeps_bundled_absence_and_rejects_aborting_defaults() {
         );
         let mut macros = library(&[&definitions]).with_resolution(&root_macro_resolution(), false);
         macros.package_namespaces_complete = true;
-        let result = extract_model_dependencies(sql, &macros, &HashMap::new(), None);
+        let result =
+            extract_model_dependencies(sql, &macros, &HashMap::new(), ConfigBool::Known(true));
         assert_eq!(codes(&result), [expected]);
     }
 }
@@ -3192,7 +3199,7 @@ fn sql_proof_keeps_both_bundled_assumptions() {
         r#"{{ adapter.dispatch('choose', 'other')() }}"#,
         &macros,
         &HashMap::new(),
-        None,
+        ConfigBool::Known(true),
     );
     assert_eq!(
         codes(&result),
@@ -3223,7 +3230,7 @@ fn sql_proof_rejects_bundled_macros_whose_calls_reach_the_project() {
             r#"{{ adapter.dispatch('choose', 'root')() }}"#,
             &macros,
             &HashMap::new(),
-            None,
+            ConfigBool::Known(true),
         );
         assert_eq!(codes(&result), [expected], "{:?}", result.reasons);
     }
@@ -3245,7 +3252,7 @@ fn sql_proof_does_not_assume_correlated_adapter_choices() {
         "{{ adapter.dispatch('outer', 'root')() }}",
         &macros,
         &HashMap::new(),
-        None,
+        ConfigBool::Known(true),
     );
     assert_eq!(codes(&result), ["unsupported_dispatch"]);
     assert!(result.refs.is_empty());
@@ -3291,7 +3298,7 @@ fn reviewed_dispatch_requires_a_common_audited_target() {
             r#"{{ adapter.dispatch('choose', 'root')() }}"#,
             &macros,
             &HashMap::new(),
-            None,
+            ConfigBool::Known(true),
         );
         if accepted {
             assert_eq!(codes(&direct), ["bundled_macro"]);
@@ -3366,7 +3373,7 @@ fn audited_methods_require_data_and_preserve_string_evidence() {
         r#"{{ dbt.safe_cast('x', 'a' if var('v') else 'b') }}"#,
         r#"{% if var('v') %}{% set t = 'a' %}{% else %}{% set t = dbt.type_string() %}{% endif %}{{ dbt.safe_cast('x', t) }}"#,
     ] {
-        let e = extract_model_dependencies(sql, &macros, &HashMap::new(), None);
+        let e = extract_model_dependencies(sql, &macros, &HashMap::new(), ConfigBool::Known(true));
         assert_eq!(codes(&e), ["bundled_macro"], "{sql}: {:?}", e.reasons);
         assert!(e.reasons.iter().any(|r| matches!(r, DependencyReason::BundledMacro{macro_name,..} if macro_name=="safe_cast")));
     }
@@ -3380,7 +3387,7 @@ fn audited_methods_require_data_and_preserve_string_evidence() {
         r#"{% set t = [] %}{% do t.append(t) %}{{ dbt.safe_cast(t, 'array<geography>') }}"#,
         r#"{% set t = [] %}{% set alias=t %}{% do alias.append({'strip':hidden}) %}{{ dbt.safe_cast(t, 'array<geography>') }}"#,
     ] {
-        let e = extract_model_dependencies(sql, &macros, &HashMap::new(), None);
+        let e = extract_model_dependencies(sql, &macros, &HashMap::new(), ConfigBool::Known(true));
         assert!(
             codes(&e).contains(&"unsupported_macro_namespace"),
             "{sql}: {:?}",
@@ -3434,7 +3441,7 @@ fn proof_rejects_callable_method_receivers_in_captured_arguments() {
             false,
         ),
     ] {
-        let e = extract_model_dependencies(sql, &macros, &HashMap::new(), None);
+        let e = extract_model_dependencies(sql, &macros, &HashMap::new(), ConfigBool::Known(true));
         if accepted {
             assert_eq!(codes(&e), ["bundled_macro"]);
         } else {
@@ -3496,7 +3503,7 @@ fn repeated_receiver_walks_exhaust_the_model_work_budget() {
 {{% endfor %}}
 {{{{ ref('after') }}}}"#
         );
-        let e = extract_model_dependencies(&sql, &macros, &HashMap::new(), None);
+        let e = extract_model_dependencies(&sql, &macros, &HashMap::new(), ConfigBool::Known(true));
         assert_eq!(ref_names(&e), ["before"]);
         assert!(codes(&e).contains(&expected), "{:?}", e.reasons);
         assert!(
@@ -3518,7 +3525,7 @@ fn receiver_item_limit_alone_does_not_stop_the_model() {
     let sql = r#"{% set fields = range(10000) | list %}
         {{ dbt.safe_cast(fields, 'array<string>') }}
         {{ ref('after') }}"#;
-    let e = extract_model_dependencies(sql, &macros, &HashMap::new(), None);
+    let e = extract_model_dependencies(sql, &macros, &HashMap::new(), ConfigBool::Known(true));
     assert_eq!(ref_names(&e), ["after"]);
     assert_eq!(codes(&e), ["unsupported_macro_namespace"]);
 }

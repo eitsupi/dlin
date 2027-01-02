@@ -52,6 +52,23 @@ pub struct SchemaFile {
 #[derive(Debug, Deserialize, Clone)]
 pub struct PropertiesEntry {
     pub name: String,
+    #[serde(default)]
+    pub config: Option<EnabledConfig>,
+}
+
+/// The `config:` of an entry, of which only `enabled` is read.
+#[derive(Debug, Deserialize, Clone)]
+pub struct EnabledConfig {
+    /// As written: a boolean, or a string that may hold Jinja.
+    #[serde(default)]
+    pub enabled: Option<serde_json::Value>,
+}
+
+impl EnabledConfig {
+    /// The `enabled` that `config` sets, if any.
+    pub fn value(config: &Option<Self>) -> Option<&serde_json::Value> {
+        config.as_ref()?.enabled.as_ref()
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -59,6 +76,8 @@ pub struct SourceDefinition {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub config: Option<EnabledConfig>,
     #[serde(default)]
     pub tables: Vec<SourceTable>,
 }
@@ -68,6 +87,9 @@ pub struct SourceTable {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    /// Config of this table, over the source's.
+    #[serde(default)]
+    pub config: Option<EnabledConfig>,
     #[serde(default)]
     pub columns: Vec<ColumnDefinition>,
 }
@@ -118,6 +140,30 @@ impl TestDefinition {
                 None
             }
         }
+    }
+
+    /// The mapping that holds the arguments and config of a test given as
+    /// one: `{test_name: {arguments, config, ...}}`, or the flat form with
+    /// `test_name:` beside them.
+    pub fn body(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        let TestDefinition::Complex(value) = self else {
+            return None;
+        };
+        let definition = value.as_object()?;
+        match self.test_name() {
+            Some(name) if !definition.contains_key("test_name") => {
+                definition.get(name)?.as_object()
+            }
+            _ => Some(definition),
+        }
+    }
+
+    /// The `enabled` the test sets, in its `config` or beside it.
+    pub fn enabled(&self) -> Option<&serde_json::Value> {
+        let body = self.body()?;
+        body.get("config")
+            .and_then(|config| config.get("enabled"))
+            .or_else(|| body.get("enabled"))
     }
 }
 
@@ -251,6 +297,8 @@ pub struct SnapshotDefinition {
     /// Upstream relation, e.g. `ref('model_name')`.
     #[serde(default)]
     pub relation: Option<String>,
+    #[serde(default)]
+    pub config: Option<EnabledConfig>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -268,6 +316,8 @@ pub struct ExposureDefinition {
     pub maturity: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub config: Option<EnabledConfig>,
     #[serde(default)]
     pub owner: Option<ExposureOwner>,
 }

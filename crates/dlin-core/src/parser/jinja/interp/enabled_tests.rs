@@ -21,7 +21,7 @@ fn run(sql: &str, base: bool, vars: &[(&str, serde_json::Value)]) -> DependencyE
         .iter()
         .map(|(name, value)| (name.to_string(), value.clone()))
         .collect();
-    extract_model_dependencies(sql, &library, &vars, Some(ConfigBool::Known(base)))
+    extract_model_dependencies(sql, &library, &vars, ConfigBool::Known(base))
 }
 
 fn run_vars(sql: &str, base: bool, vars: &[(&str, serde_json::Value)]) -> SqlEnabled {
@@ -243,14 +243,9 @@ fn an_unknown_value_before_rendering_stays_unknown() {
     let library = MacroLibrary::default();
     let vars = HashMap::new();
     let unknown = |sql: &str| {
-        extract_model_dependencies(
-            sql,
-            &library,
-            &vars,
-            Some(ConfigBool::Unknown(causes.clone())),
-        )
-        .enabled
-        .unwrap()
+        extract_model_dependencies(sql, &library, &vars, ConfigBool::Unknown(causes.clone()))
+            .enabled
+            .unwrap()
     };
     assert_eq!(unknown_codes(unknown("select 1")), ["unresolved_var"]);
     assert_eq!(
@@ -274,13 +269,12 @@ fn a_dict_argument_and_unknown_kwargs_are_read() {
 }
 
 #[test]
-fn not_evaluated_without_a_value_before_rendering() {
+fn not_evaluated_for_a_template_that_is_not_a_resource() {
     let library = MacroLibrary::default();
-    let e = extract_model_dependencies(
+    let e = extract_dependencies(
         &format!("{{{{ config(enabled=false) }}}}{REF}"),
         &library,
         &HashMap::new(),
-        None,
     );
     assert_eq!(e.enabled, None);
     assert_eq!(e.refs.len(), 1);

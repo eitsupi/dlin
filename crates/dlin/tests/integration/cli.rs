@@ -560,6 +560,64 @@ fn write_project(project: &std::path::Path, files: &[(&str, &str)]) {
 }
 
 #[test]
+fn test_changed_yaml_skips_its_disabled_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_project(
+        tmp.path(),
+        &[
+            ("dbt_project.yml", "name: demo\n"),
+            (
+                "models/props.yml",
+                r#"
+sources:
+  - name: raw
+    config: {enabled: false}
+    tables: [name: t, {name: u, config: {enabled: true}}]
+seeds:
+  - name: codes
+    config: {enabled: false}
+models:
+  - name: orders
+    config: {enabled: false}
+exposures:
+  - name: dash
+    type: dashboard
+    owner: {name: a}
+    depends_on: [ref('codes')]
+"#,
+            ),
+            ("seeds/codes.csv", "id\n1\n"),
+            ("models/orders.sql", "select 1 as id"),
+            // References to disabled nodes do not make them selectable.
+            (
+                "models/m.sql",
+                r#"select * from {{ ref('orders') }}, {{ source('raw', 't') }}"#,
+            ),
+        ],
+    );
+    let output = run_in_project(
+        tmp.path(),
+        &["list", "--source", "sql", "--output", "plain"],
+        "models/props.yml",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "source\traw.u\n");
+    for id in ["source.raw.t", "seed.codes", "model.orders"] {
+        assert!(
+            stderr.contains(&format!("{id} is disabled, skipping its entry")),
+            "{stderr}"
+        );
+    }
+    assert!(
+        stderr.contains(
+            "exposure 'dash' in models/props.yml is left out, as in dbt: seed.codes is disabled."
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn test_changed_yaml_selects_the_nodes_of_its_entries() {
     let tmp = tempfile::tempdir().unwrap();
     write_project(
@@ -1307,8 +1365,5 @@ fn sql_mode_leaves_out_disabled_models_and_marks_unknown_ones() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("model.b is disabled by its enabled config, skipping"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("model.b is disabled, skipping"), "{stderr}");
 }
