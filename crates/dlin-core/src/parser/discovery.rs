@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -126,7 +127,7 @@ pub fn discover_files(paths: &ResolvedPaths) -> Result<DiscoveredFiles> {
                     let (generic, singular): (Vec<_>, Vec<_>) = walked
                         .sql
                         .into_iter()
-                        .partition(|path| is_generic_test_definition(dir, path));
+                        .partition(|path| is_generic_test_definition(dirs, path));
                     generic_test_sql_files.extend(generic);
                     discovered.test_sql_files.extend(singular);
                     discovered.yaml_files.extend(walked.yaml);
@@ -139,12 +140,22 @@ pub fn discover_files(paths: &ResolvedPaths) -> Result<DiscoveredFiles> {
     }
 
     discovered.macro_sql_files.extend(generic_test_sql_files);
-    // A file is one macro file even when it is under both a macro path and
-    // a test path's `generic/`. The first occurrence keeps its precedence.
-    let mut seen = std::collections::HashSet::new();
-    discovered
-        .macro_sql_files
-        .retain(|path| seen.insert(path.clone()));
+    // Settings may name overlapping directories. A file is one input of its
+    // kind, in the place where it was found first, and a YAML file is one
+    // input whatever the kinds of its directories.
+    for files in [
+        &mut discovered.model_sql_files,
+        &mut discovered.model_python_files,
+        &mut discovered.analysis_sql_files,
+        &mut discovered.seed_files,
+        &mut discovered.snapshot_sql_files,
+        &mut discovered.test_sql_files,
+        &mut discovered.yaml_files,
+        &mut discovered.macro_sql_files,
+    ] {
+        let mut seen = HashSet::new();
+        files.retain(|path| seen.insert(path.clone()));
+    }
 
     discovered.skipped_inputs.sort();
     discovered.skipped_inputs.dedup();
@@ -155,9 +166,14 @@ pub fn discover_files(paths: &ResolvedPaths) -> Result<DiscoveredFiles> {
 
 /// Whether a SQL file in a test path is under the `generic/` directory at
 /// the root of that test path, where dbt reads generic test definitions.
-/// `tests/unit/generic/x.sql` is not: only the first component counts.
-fn is_generic_test_definition(test_root: &Path, path: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(test_root) else {
+/// `tests/unit/generic/x.sql` is not: only the first component counts. When
+/// test paths overlap, the outermost one decides, in any order.
+fn is_generic_test_definition(test_roots: &[PathBuf], path: &Path) -> bool {
+    let Some(relative) = test_roots
+        .iter()
+        .filter_map(|root| path.strip_prefix(root).ok())
+        .max_by_key(|relative| relative.components().count())
+    else {
         return false;
     };
     let mut components = relative.components();
@@ -634,6 +650,101 @@ mod tests {
         assert!(discovered.snapshot_sql_files.is_empty());
         assert!(discovered.test_sql_files.is_empty());
         assert!(discovered.yaml_files.is_empty());
+    }
+
+    /// The same file is one input however the settings name its directory, and
+    /// files of the same name in different directories are not the same file.
+    #[test]
+    fn test_discover_files_in_overlapping_paths() {
+        let files = [
+            "r/a.sql",
+            "r/b.py",
+            "r/c.csv",
+            "r/p.yml",
+            "r/in/a.sql",
+            "r/in/b.py",
+            "r/in/c.csv",
+            "r/in/p.yml",
+        ];
+        let sorted = |mut paths: Vec<String>| {
+            paths.sort();
+            paths
+        };
+        for paths in [
+            r#"["r"]"#,
+            r#"["r", "r/in"]"#,
+            r#"["r/in", "r"]"#,
+            r#"["r", "r"]"#,
+            r#"["r", "./r/"]"#,
+            r#"["r", "r/in/.."]"#,
+        ] {
+            let (tmp, paths, _) = load_project(&format!(
+                "name: p\nmodel-paths: {paths}\nseed-paths: {paths}\nsnapshot-paths: {paths}\n\
+                 test-paths: {paths}\nanalysis-paths: {paths}\nmacro-paths: {paths}\n"
+            ));
+            for file in files {
+                let path = tmp.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "").unwrap();
+            }
+            let found = discover_files(&paths).unwrap();
+            let base = crate::input::normalize_path(tmp.path());
+            let relative = |files: &[PathBuf]| {
+                sorted(
+                    files
+                        .iter()
+                        .map(|path| relative_display_path(path, &base))
+                        .collect(),
+                )
+            };
+            let sql = ["r/a.sql", "r/in/a.sql"];
+            assert_eq!(relative(&found.model_sql_files), sql);
+            assert_eq!(relative(&found.analysis_sql_files), sql);
+            assert_eq!(relative(&found.snapshot_sql_files), sql);
+            assert_eq!(relative(&found.test_sql_files), sql);
+            assert_eq!(relative(&found.macro_sql_files), sql);
+            assert_eq!(relative(&found.model_python_files), ["r/b.py", "r/in/b.py"]);
+            assert_eq!(relative(&found.seed_files), ["r/c.csv", "r/in/c.csv"]);
+            assert_eq!(relative(&found.yaml_files), ["r/in/p.yml", "r/p.yml"]);
+        }
+    }
+
+    /// The first setting that reaches a file gives its place in the order.
+    #[test]
+    fn test_discover_files_keeps_the_first_occurrence() {
+        let (tmp, paths, _) = load_project(r#"{name: p, model-paths: ["m/z", "m"]}"#);
+        for file in ["m/a.sql", "m/z/b.sql"] {
+            let path = tmp.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "select 1").unwrap();
+        }
+        let found = discover_files(&paths).unwrap();
+        let names: Vec<_> = found
+            .model_sql_files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["b.sql", "a.sql"]);
+    }
+
+    /// The outermost test path decides whether a `generic/` directory holds
+    /// definitions of generic tests, as in dbt.
+    #[test]
+    fn test_discover_files_generic_directory_in_overlapping_test_paths() {
+        for (paths, file, generic) in [
+            (r#"["t", "t/generic"]"#, "t/generic/g.sql", true),
+            (r#"["t/generic", "t"]"#, "t/generic/g.sql", true),
+            (r#"["t", "t/x"]"#, "t/x/generic/g.sql", false),
+            (r#"["t/x", "t"]"#, "t/x/generic/g.sql", false),
+        ] {
+            let (tmp, paths, _) = load_project(&format!("name: p\ntest-paths: {paths}\n"));
+            let file = tmp.path().join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "select 1").unwrap();
+            let found = discover_files(&paths).unwrap();
+            assert_eq!(found.macro_sql_files.len(), usize::from(generic));
+            assert_eq!(found.test_sql_files.len(), usize::from(!generic));
+        }
     }
 
     fn load_project(dbt_project_yml: &str) -> (tempfile::TempDir, ResolvedPaths, DbtProject) {
