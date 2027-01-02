@@ -301,6 +301,10 @@ pub struct ModelDefinition {
     pub columns: Vec<ColumnDefinition>,
     #[serde(default)]
     pub config: Option<ModelConfig>,
+    /// dbt Fusion 2.0.15 rejects every `tags` written directly under a model
+    /// with `UnusedConfigKey` (dbt1060). It reads `config.tags`, which may
+    /// also be one string or empty. dlin still reads a list here, `[]`
+    /// included, but not one string or an empty value.
     #[serde(default)]
     pub tags: Vec<String>,
     /// Model-level tests (not attached to a specific column)
