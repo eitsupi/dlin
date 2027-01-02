@@ -92,7 +92,11 @@ fn test_build_graph_with_snapshots() {
 
     let snap_dir = project_dir.join("snapshots");
     fs::create_dir_all(&snap_dir).unwrap();
-    fs::write(snap_dir.join("snap_orders.sql"), "SELECT 1").unwrap();
+    fs::write(
+        snap_dir.join("snap_orders.sql"),
+        r#"{% snapshot snap_orders %}SELECT 1{% endsnapshot %}"#,
+    )
+    .unwrap();
 
     let files = DiscoveredFiles {
         snapshot_sql_files: vec![project_dir.join("snapshots/snap_orders.sql")],

@@ -244,7 +244,7 @@ fn test_build_graph_yaml_snapshot_sql_takes_precedence() {
     fs::create_dir_all(&snap_dir).unwrap();
     fs::write(
         snap_dir.join("snap_orders.sql"),
-        "SELECT * FROM {{ ref('stg_orders') }}",
+        r#"{% snapshot snap_orders %}SELECT * FROM {{ ref('stg_orders') }}{% endsnapshot %}"#,
     )
     .unwrap();
     fs::write(

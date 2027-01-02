@@ -389,6 +389,98 @@ fn rewrite_tags(source: &str, blocks: BlockSet) -> Option<(String, OffsetMap)> {
     Some((rewritten, offsets))
 }
 
+/// A snapshot that a SQL file defines in a `{% snapshot name %}` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotBlock {
+    pub(crate) name: String,
+    /// The body of the block, with the macros of the file outside its
+    /// snapshots. Everything else is blank, so lines and offsets are those
+    /// of the file.
+    pub(crate) source: String,
+}
+
+/// The snapshots a file defines, in order. Text outside the blocks belongs
+/// to none of them, as in dbt. Fails when the file cannot be tokenized or
+/// its blocks are not closed.
+pub(crate) fn snapshot_blocks(source: &str) -> Result<Vec<SnapshotBlock>, ParseFailure> {
+    let source = normalize_tag_whitespace(source).map_err(ParseFailure::from)?;
+    let tokens = minijinja::machinery::tokenize(&source, false, SyntaxConfig::default())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| ParseFailure {
+            line: error.line().and_then(|line| u32::try_from(line).ok()),
+        })?;
+    let mut snapshots: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    let mut macros: Vec<std::ops::Range<usize>> = Vec::new();
+    // The snapshot or macro being read, with where its text starts.
+    let mut snapshot: Option<(String, usize)> = None;
+    let mut macro_start: Option<usize> = None;
+    for (index, (token, span)) in tokens.iter().enumerate() {
+        if !matches!(token, Token::BlockStart) {
+            continue;
+        }
+        let Some((Token::Ident(keyword), _)) = tokens.get(index + 1) else {
+            continue;
+        };
+        let failure = || ParseFailure {
+            line: Some(u32::from(span.start_line)),
+        };
+        let tag_start = span.start_offset as usize;
+        let tag_end = |from| {
+            block_end(&tokens, from)
+                .map(|end| tokens[end].1.end_offset as usize)
+                .ok_or_else(failure)
+        };
+        match *keyword {
+            "snapshot" => {
+                let Some((Token::Ident(name), _)) = tokens.get(index + 2) else {
+                    return Err(failure());
+                };
+                if snapshot.is_some() || macro_start.is_some() {
+                    return Err(failure());
+                }
+                snapshot = Some((name.to_string(), tag_end(index + 3)?));
+            }
+            "endsnapshot" => {
+                let (name, start) = snapshot.take().ok_or_else(failure)?;
+                snapshots.push((name, start..tag_start));
+            }
+            "macro" if snapshot.is_none() => macro_start = macro_start.or(Some(tag_start)),
+            "endmacro" if snapshot.is_none() => {
+                let start = macro_start.take().ok_or_else(failure)?;
+                macros.push(start..tag_end(index + 2)?);
+            }
+            _ => {}
+        }
+    }
+    if snapshot.is_some() || macro_start.is_some() {
+        return Err(ParseFailure { line: None });
+    }
+    Ok(snapshots
+        .into_iter()
+        .map(|(name, body)| SnapshotBlock {
+            name,
+            source: keep_ranges(&source, macros.iter().chain([&body])),
+        })
+        .collect())
+}
+
+/// `source` with everything outside `ranges` blank, keeping its newlines
+/// and byte offsets.
+fn keep_ranges<'r>(
+    source: &str,
+    ranges: impl Iterator<Item = &'r std::ops::Range<usize>> + Clone,
+) -> String {
+    let mut kept = String::with_capacity(source.len());
+    for (at, c) in source.char_indices() {
+        if c == '\n' || ranges.clone().any(|range| range.contains(&at)) {
+            kept.push(c);
+        } else {
+            kept.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        }
+    }
+    kept
+}
+
 /// The index of the first block end at or after `from`.
 fn block_end(tokens: &Tokens<'_>, from: usize) -> Option<usize> {
     (from..tokens.len()).find(|&i| matches!(tokens[i].0, Token::BlockEnd))
