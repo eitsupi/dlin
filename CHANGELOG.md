@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.5.0] - 2027-01-02
+
+### Breaking Changes
+
+- Analyses now have node type `analysis` in SQL and manifest modes. In SQL mode, replace `model.<name>` with `analysis.<name>` for analyses. `ref()` no longer resolves to them. To keep analyses in a model filter, use `--node-type model,analysis` or include both types in MCP `node_types`. Impact reports assign analyses low severity and list them in `impacted_nodes` (PR 337)
+- SQL mode now evaluates `enabled` for models, seeds, snapshots, sources, analyses, exposures and tests. Disabled nodes and tests that always depend on them drop out of the graph. Manifest mode also omits nodes marked `enabled: false`, including tests of disabled models (PRs 338, 349)
+- Use `enabled: true` to enable a node. As in dbt Fusion, YAML `yes` and `on` are strings, so `enabled: yes` and `enabled: on` disable it. Use `false` for a false variable because an unquoted `no` is a nonempty string and evaluates to true in Jinja (PR 351)
+- SQL mode names snapshots after their `{% snapshot %}` blocks. Update IDs that used the file name. A file with no blocks defines no snapshots. Passing a file with several blocks selects all its enabled snapshots in both modes (PRs 348, 349)
+- When supplied file paths select no nodes, `graph` and `list` now fail instead of showing the whole project. An empty pipe still counts as no input. YAML entries select only nodes of the corresponding kind (PRs 337, 347)
+- In `dlin-core`, update exhaustive matches for `NodeType::Analysis`, `DbtLineageError::NoNodesForInputs`, and the `DisabledRef` and `DisabledSource` variants of `DependencyReason` and `DependencyReasonCode`. `NodeType::RESOURCE_TYPES` now has ten entries. Update struct literals for new fields in `NodeData`, `NodeCounts`, `SummaryReport`, `DiscoveredFiles`, `DbtProject`, `ManifestConfig` and YAML definitions (PRs 337, 338, 347, 349)
+
+### Features
+
+- When SQL mode cannot determine whether a node is enabled, it keeps the node and reports `enablement.status` as `unknown` in graph and list JSON. Check `dlin summary` for the count or use `--verbose` for reasons. References to disabled targets carry `disabled_ref` or `disabled_source` (PRs 338, 349)
+- Changed YAML files can now select seeds, snapshots, analyses, singular tests and exposures by their entries (PR 347)
+- In `dlin-core`, use `build_project_graph_report` to apply resource settings from `dbt_project.yml` and `resolve_build_inputs` to skip disabled nodes when selecting files (PR 338)
+
+### Bug Fixes
+
+- Short names prefer existing nodes over unresolved references, then models over other kinds. Use the unique ID to select an analysis that shares a model's name (PR 337)
+- SQL mode warns and omits exposures that always depend on a disabled or missing node. It keeps exposures when a package, Python model or unreadable file could explain a missing target (PR 349)
+- Read properties files with unquoted names such as `n`, many references to one YAML anchor, empty lists such as `columns:`, or a single string in `config.tags`. Empty project settings use their defaults. SQL and manifest modes accept multiple email addresses for an exposure owner (PRs 351, 352)
+- Read each resource file once when configured paths overlap, so duplicate nodes no longer make name and file selection ambiguous (PR 353)
+
 ## [0.4.0] - 2026-12-12
 
 ### Breaking Changes
