@@ -17,13 +17,19 @@ pub fn find_node_by_name(graph: &LineageGraph, name: &str) -> Result<Option<Node
     find_node_where(graph, name, |_| true)
 }
 
-/// Resolve a name like [`find_node_by_name`], but only among models and
-/// unresolved model references, as a `models:` YAML entry names them.
-pub fn find_model_by_name(graph: &LineageGraph, name: &str) -> Result<Option<NodeIndex>> {
-    find_node_where(graph, name, |node| match node.node_type {
-        NodeType::Model => true,
-        NodeType::Phantom => node.unique_id.starts_with("model."),
-        _ => false,
+/// Resolve a name like [`find_node_by_name`], but only among the nodes of
+/// `kind`, as a YAML entry of that kind names them. Models include
+/// unresolved model references.
+pub fn find_node_of_kind(
+    graph: &LineageGraph,
+    kind: NodeType,
+    name: &str,
+) -> Result<Option<NodeIndex>> {
+    find_node_where(graph, name, |node| {
+        node.node_type == kind
+            || (kind == NodeType::Model
+                && node.node_type == NodeType::Phantom
+                && node.unique_id.starts_with("model."))
     })
 }
 

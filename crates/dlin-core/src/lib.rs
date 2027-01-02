@@ -213,7 +213,7 @@ fn diagnose(what: String) -> Diagnostic {
         return Diagnostic {
             what,
             why: Some(
-                "the given paths yielded no node name or ID: paths outside the project's dbt files are ignored, and a models: entry selects only models"
+                "the given paths yielded no node name or ID: paths outside the project's dbt files are ignored, a YAML entry selects only nodes of its own kind, and entries such as macros: and unit_tests: have no node"
                     .to_string(),
             ),
             hint: Some(

@@ -6,7 +6,7 @@ use path_slash::PathExt as _;
 
 use crate::error::DbtLineageError;
 use crate::graph::builder::GraphBuild;
-use crate::graph::types::LineageGraph;
+use crate::graph::types::{LineageGraph, NodeType};
 use crate::parser::project::{ResolvedPaths, is_sql_file};
 use crate::parser::yaml_schema;
 
@@ -282,14 +282,15 @@ fn resolve_sql_to_unique_id(
 }
 
 /// A resource name defined in a YAML schema file.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum YamlName {
-    /// An entry under `models:`, which names a model and nothing else.
-    Model(String),
+    /// An entry that names a node of this kind and nothing else.
+    OfKind(NodeType, String),
     Other(String),
 }
 
-/// Parse a YAML schema file and return source and model names defined in it.
+/// Parse a YAML schema file and return the names of the nodes its entries
+/// describe. Entries such as `macros:` and `unit_tests:` describe no node.
 fn expand_yaml_names(abs_path: &Path) -> Vec<YamlName> {
     let content = match std::fs::read_to_string(abs_path) {
         Ok(c) => c,
@@ -313,9 +314,37 @@ fn expand_yaml_names(abs_path: &Path) -> Vec<YamlName> {
             names.push(YamlName::Other(format!("{}.{}", source.name, table.name)));
         }
     }
-    for model in &schema.models {
-        names.push(YamlName::Model(model.name.clone()));
-    }
+    let entries = schema
+        .models
+        .iter()
+        .map(|entry| (NodeType::Model, &entry.name))
+        .chain(schema.seeds.iter().map(|e| (NodeType::Seed, &e.name)))
+        .chain(
+            schema
+                .snapshots
+                .iter()
+                .map(|e| (NodeType::Snapshot, &e.name)),
+        )
+        .chain(
+            schema
+                .analyses
+                .iter()
+                .map(|e| (NodeType::Analysis, &e.name)),
+        )
+        .chain(
+            schema
+                .data_tests
+                .iter()
+                .chain(&schema.tests)
+                .map(|e| (NodeType::Test, &e.name)),
+        )
+        .chain(
+            schema
+                .exposures
+                .iter()
+                .map(|e| (NodeType::Exposure, &e.name)),
+        );
+    names.extend(entries.map(|(kind, name)| YamlName::OfKind(kind, name.clone())));
     for sm in &schema.semantic_models {
         names.push(YamlName::Other(format!("semantic_model.{}", sm.name)));
     }
@@ -406,12 +435,13 @@ fn resolve_inputs(
             InputLine::YamlFile(abs_path) => {
                 for name in expand_yaml_names(&abs_path) {
                     let name = match name {
-                        YamlName::Model(name) => {
-                            match crate::graph::filter::find_model_by_name(graph, &name)? {
+                        YamlName::OfKind(kind, name) => {
+                            match crate::graph::filter::find_node_of_kind(graph, kind, &name)? {
                                 Some(idx) => graph[idx].unique_id.clone(),
                                 None => {
                                     crate::warn!(
-                                        "no model found for '{}' in {}, skipping.",
+                                        "no {} found for '{}' in {}, skipping.",
+                                        kind.label(),
                                         name,
                                         abs_path.display()
                                     );
@@ -446,7 +476,7 @@ fn resolve_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::types::{NodeData, NodeType};
+    use crate::graph::types::NodeData;
     use std::fs;
 
     fn make_resolved_paths(project_dir: &Path) -> ResolvedPaths {
@@ -682,7 +712,7 @@ mod tests {
         expand_yaml_names(path)
             .into_iter()
             .map(|name| match name {
-                YamlName::Model(name) | YamlName::Other(name) => name,
+                YamlName::OfKind(_, name) | YamlName::Other(name) => name,
             })
             .collect()
     }
@@ -898,6 +928,77 @@ models:
             error.downcast_ref::<DbtLineageError>(),
             Some(DbtLineageError::NoNodesForInputs(_))
         ));
+    }
+
+    #[test]
+    fn test_resolve_stdin_yaml_entries_select_only_their_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_resolved_paths(tmp.path());
+        fs::create_dir_all(tmp.path().join("models")).unwrap();
+        // A graph from SQL files, and one from a manifest, whose IDs have
+        // the package.
+        for package in ["", "shop."] {
+            let mut graph = LineageGraph::new();
+            for kind in [
+                NodeType::Model,
+                NodeType::Seed,
+                NodeType::Snapshot,
+                NodeType::Analysis,
+                NodeType::Test,
+                NodeType::Exposure,
+            ] {
+                let id = format!("{}.{package}report", kind.label());
+                graph.add_node(make_node(&id, "report", kind));
+            }
+            graph.add_node(make_node("model.gone", "gone", NodeType::Phantom));
+
+            for (key, kind) in [
+                ("seeds", "seed"),
+                ("snapshots", "snapshot"),
+                ("analyses", "analysis"),
+                ("data_tests", "test"),
+                ("tests", "test"),
+                ("exposures", "exposure"),
+            ] {
+                // `gone` is an unresolved model, so no entry here names it.
+                let yaml = format!("{key}:\n  - name: gone\n  - name: report\n");
+                fs::write(tmp.path().join("models/schema.yml"), yaml).unwrap();
+                let lines = vec!["models/schema.yml".to_string()];
+                let result =
+                    resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
+                assert_eq!(result, [format!("{kind}.{package}report")], "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_stdin_yaml_without_node_entries_selects_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_resolved_paths(tmp.path());
+        fs::create_dir_all(tmp.path().join("models")).unwrap();
+        fs::write(
+            tmp.path().join("models/macros.yml"),
+            r#"
+macros:
+  - name: orders
+"#,
+        )
+        .unwrap();
+        let mut graph = LineageGraph::new();
+        graph.add_node(make_node("model.orders", "orders", NodeType::Model));
+
+        let mut lines = vec!["models/macros.yml".to_string()];
+        let error =
+            resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<DbtLineageError>(),
+            Some(DbtLineageError::NoNodesForInputs(_))
+        ));
+
+        // It does not get in the way of inputs that select a node.
+        lines.push("orders".to_string());
+        let result = resolve_stdin_inputs(&lines, &graph, &paths, tmp.path(), tmp.path()).unwrap();
+        assert_eq!(result, ["orders"]);
     }
 
     #[test]

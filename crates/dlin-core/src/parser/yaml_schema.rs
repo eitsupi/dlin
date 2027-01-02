@@ -1,29 +1,57 @@
 use serde::Deserialize;
 
-/// Top-level schema YAML file (can contain sources, models, snapshots, exposures,
-/// semantic_models, metrics, saved_queries)
+/// A list that may be left empty, as in `seeds:` with nothing under it.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Top-level schema YAML file
 #[derive(Debug, Deserialize, Default)]
 pub struct SchemaFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub sources: Vec<SourceDefinition>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub models: Vec<ModelDefinition>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub seeds: Vec<PropertiesEntry>,
+
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub snapshots: Vec<SnapshotDefinition>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub analyses: Vec<PropertiesEntry>,
+
+    /// Properties of singular tests.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub data_tests: Vec<PropertiesEntry>,
+
+    /// The former name of `data_tests`. dbt reads both.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub tests: Vec<PropertiesEntry>,
+
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub exposures: Vec<ExposureDefinition>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub semantic_models: Vec<SemanticModelDefinition>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub metrics: Vec<MetricDefinition>,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub saved_queries: Vec<SavedQueryDefinition>,
+}
+
+/// An entry giving properties to a resource that a file defines.
+#[derive(Debug, Deserialize, Clone)]
+pub struct PropertiesEntry {
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -395,6 +423,19 @@ pub fn parse_schema_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_empty_top_level_lists() {
+        let yaml = r#"
+seeds:
+sources:
+models:
+  - name: orders
+"#;
+        let schema = parse_schema_file(yaml, None).unwrap();
+        assert!(schema.seeds.is_empty() && schema.sources.is_empty());
+        assert_eq!(schema.models[0].name, "orders");
+    }
 
     #[test]
     fn test_parse_sources() {

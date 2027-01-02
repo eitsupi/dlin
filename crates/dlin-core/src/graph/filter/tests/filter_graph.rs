@@ -518,7 +518,7 @@ fn test_lookup_holds_phantom_stages_until_a_real_node_or_the_end() {
 }
 
 #[test]
-fn test_model_lookup_considers_only_models() {
+fn test_lookup_of_a_kind_considers_only_that_kind() {
     let mut g = LineageGraph::new();
     g.add_node(make_node(
         "analysis.report",
@@ -534,7 +534,10 @@ fn test_model_lookup_considers_only_models() {
         None,
         vec![],
     ));
-    assert_eq!(find_model_by_name(&g, "report").unwrap(), None);
+    assert_eq!(
+        find_node_of_kind(&g, NodeType::Model, "report").unwrap(),
+        None
+    );
 
     let phantom = g.add_node(make_node(
         "model.report",
@@ -550,7 +553,10 @@ fn test_model_lookup_considers_only_models() {
         None,
         vec![],
     ));
-    assert_eq!(find_model_by_name(&g, "report").unwrap(), Some(phantom));
+    assert_eq!(
+        find_node_of_kind(&g, NodeType::Model, "report").unwrap(),
+        Some(phantom)
+    );
 
     let model = g.add_node(make_node(
         "model.shop.report",
@@ -559,8 +565,14 @@ fn test_model_lookup_considers_only_models() {
         None,
         vec![],
     ));
-    assert_eq!(find_model_by_name(&g, "report").unwrap(), Some(model));
-    assert_eq!(find_model_by_name(&g, "analysis.report").unwrap(), None);
+    assert_eq!(
+        find_node_of_kind(&g, NodeType::Model, "report").unwrap(),
+        Some(model)
+    );
+    assert_eq!(
+        find_node_of_kind(&g, NodeType::Model, "analysis.report").unwrap(),
+        None
+    );
 }
 
 #[test]

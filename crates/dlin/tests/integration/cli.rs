@@ -529,6 +529,134 @@ fn test_stdin_ignores_non_dbt_files_beside_a_node() {
     assert_eq!(stdout, "model\tstg_orders\n");
 }
 
+/// Run `dlin <args>` on the project at `project` with `stdin` piped in, from
+/// the project's directory.
+fn run_in_project(project: &std::path::Path, args: &[&str], stdin: &str) -> std::process::Output {
+    use std::io::Write;
+    let mut child = Command::new(binary_path())
+        .args(args)
+        .current_dir(project)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn binary");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Write `files`, pairs of a path and its content, under `project`.
+fn write_project(project: &std::path::Path, files: &[(&str, &str)]) {
+    for (path, content) in files {
+        let path = project.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+#[test]
+fn test_changed_yaml_selects_the_nodes_of_its_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_project(
+        tmp.path(),
+        &[
+            ("dbt_project.yml", "name: demo\n"),
+            ("models/orders.sql", "select 1 as id"),
+            ("models/codes.sql", "select 1 as id"),
+            ("seeds/codes.csv", "id\n1\n"),
+            ("seeds/props.yml", "seeds:\n  - name: codes\n"),
+            (
+                "analyses/report.sql",
+                r#"select * from {{ ref('orders') }}"#,
+            ),
+            ("analyses/props.yml", "analyses:\n  - name: report\n"),
+            (
+                "snapshots/snap.yml",
+                r#"
+snapshots:
+  - name: snap
+    relation: ref('orders')
+"#,
+            ),
+            (
+                "tests/check_orders.sql",
+                r#"select * from {{ ref('orders') }}"#,
+            ),
+            ("tests/props.yml", "data_tests:\n  - name: check_orders\n"),
+            (
+                "models/exposures.yml",
+                r#"
+exposures:
+  - name: dash
+    type: dashboard
+    owner: {name: a}
+    depends_on: [ref('orders')]
+"#,
+            ),
+            ("models/macros.yml", "macros:\n  - name: orders\n"),
+        ],
+    );
+    let manifest = serde_json::json!({
+        "metadata": {
+            "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"
+        },
+        "nodes": {
+            "model.demo.orders": {"unique_id": "model.demo.orders", "name": "orders", "resource_type": "model"},
+            "model.demo.codes": {"unique_id": "model.demo.codes", "name": "codes", "resource_type": "model"},
+            "seed.demo.codes": {"unique_id": "seed.demo.codes", "name": "codes", "resource_type": "seed"},
+            "analysis.demo.report": {"unique_id": "analysis.demo.report", "name": "report", "resource_type": "analysis"},
+            "snapshot.demo.snap": {"unique_id": "snapshot.demo.snap", "name": "snap", "resource_type": "snapshot"},
+            "test.demo.check_orders": {"unique_id": "test.demo.check_orders", "name": "check_orders", "resource_type": "test"}
+        },
+        "sources": {},
+        "exposures": {"exposure.demo.dash": {"unique_id": "exposure.demo.dash", "name": "dash"}}
+    });
+    write_project(
+        tmp.path(),
+        &[("target/manifest.json", &manifest.to_string())],
+    );
+
+    for source in ["sql", "manifest"] {
+        for (yaml, expected) in [
+            ("seeds/props.yml", "seed\tcodes\n"),
+            ("analyses/props.yml", "analysis\treport\n"),
+            ("snapshots/snap.yml", "snapshot\tsnap\n"),
+            ("tests/props.yml", "test\tcheck_orders\n"),
+            ("models/exposures.yml", "exposure\tdash\n"),
+        ] {
+            let output = run_in_project(
+                tmp.path(),
+                &["list", "--source", source, "--output", "plain"],
+                yaml,
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{source} {yaml}: {stderr}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{source} {yaml}: {stderr}"
+            );
+        }
+        let output = run_in_project(
+            tmp.path(),
+            &["list", "--source", source],
+            "models/macros.yml",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{source}");
+        assert!(
+            stderr.contains("no nodes found for the given inputs: models/macros.yml")
+                && stderr.contains("macros:"),
+            "{source}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn test_no_input_shows_the_whole_project() {
     let output = run_with_stdin(&["list", "--output", "plain"], b"");
