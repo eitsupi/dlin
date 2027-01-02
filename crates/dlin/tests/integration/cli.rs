@@ -560,6 +560,61 @@ fn write_project(project: &std::path::Path, files: &[(&str, &str)]) {
 }
 
 #[test]
+fn test_changed_snapshot_file_selects_its_enabled_snapshots() {
+    let on = |name: &str| {
+        format!("{{% snapshot {name} %}}select * from {{{{ ref('orders') }}}}{{% endsnapshot %}}\n")
+    };
+    let off = |name: &str| {
+        format!(
+            "{{% snapshot {name} %}}{{{{ config(enabled=false) }}}} select 1{{% endsnapshot %}}\n"
+        )
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    write_project(
+        tmp.path(),
+        &[
+            ("dbt_project.yml", "name: demo\n"),
+            ("models/orders.sql", "select 1 as id"),
+            (
+                "snapshots/mixed.sql",
+                &[off("off_1"), on("on_1"), off("off_2"), on("on_2")].concat(),
+            ),
+            ("snapshots/off.sql", &[off("off_3"), off("off_4")].concat()),
+        ],
+    );
+    for command in [
+        &["list", "-o", "json"][..],
+        &["graph", "-o", "json", "-u", "0", "-d", "0"],
+        &["impact", "-o", "json"],
+    ] {
+        let output = run_in_project(tmp.path(), command, "snapshots/mixed.sql");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{command:?}: {stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for name in ["on_1", "on_2"] {
+            assert!(stdout.contains(&format!("\"snapshot.{name}\"")), "{stdout}");
+        }
+        for name in ["off_1", "off_2"] {
+            assert!(!stdout.contains(name), "{stdout}");
+            assert!(
+                stderr.contains(&format!("snapshot.{name} is disabled, skipping it in")),
+                "{stderr}"
+            );
+        }
+    }
+
+    let output = run_in_project(tmp.path(), &["list"], "snapshots/off.sql");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    for name in ["off_3", "off_4"] {
+        assert!(
+            stderr.contains(&format!("snapshot.{name} is disabled, skipping it in")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn test_changed_yaml_skips_its_disabled_entries() {
     let tmp = tempfile::tempdir().unwrap();
     write_project(
@@ -1094,6 +1149,8 @@ fn sql_path_selects_the_exact_node_across_cli_commands() {
             "model.a.customers":{"unique_id":"model.a.customers","name":"customers","resource_type":"model","original_file_path":"models/customers.sql","compiled_code":"select 1 as id"},
             "snapshot.a.history":{"unique_id":"snapshot.a.history","name":"history","resource_type":"snapshot","original_file_path":"snapshots/history.sql","compiled_code":"select 1 as id"},
             "snapshot.a.shared_b":{"unique_id":"snapshot.a.shared_b","name":"shared_b","resource_type":"snapshot","original_file_path":"snapshots/shared.sql"},
+            "model.a.daily":{"unique_id":"model.a.daily","name":"daily","resource_type":"model","original_file_path":"models/daily.sql"},
+            "model.b.daily":{"unique_id":"model.b.daily","name":"daily","resource_type":"model","original_file_path":"models/daily.sql"},
             "snapshot.a.shared_a":{"unique_id":"snapshot.a.shared_a","name":"shared_a","resource_type":"snapshot","original_file_path":"snapshots/shared.sql"}
           }
         }"#,
@@ -1147,10 +1204,20 @@ fn sql_path_selects_the_exact_node_across_cli_commands() {
         );
     }
 
-    let output = run(&["graph"], &["snapshots/shared.sql"]);
+    // A file of snapshots selects each of them.
+    let result = json(&["list"], &["snapshots/shared.sql"]);
+    let ids: Vec<_> = result
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["unique_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["snapshot.a.shared_a", "snapshot.a.shared_b"]);
+
+    let output = run(&["graph"], &["models/daily.sql"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains(
-        "ambiguous node path 'snapshots/shared.sql': snapshot.a.shared_a, snapshot.a.shared_b. Specify a unique_id."
+        "ambiguous node path 'models/daily.sql': model.a.daily, model.b.daily. Specify a unique_id."
     ));
 
     for command in [&["impact"][..], &["column", "upstream"][..]] {

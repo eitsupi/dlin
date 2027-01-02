@@ -86,9 +86,10 @@ struct GraphBuilder<'a> {
     /// version's ID. dbt does not fall back to an earlier version.
     disabled_aliases: HashMap<String, String>,
     /// The files, other than YAML, of the nodes known to be disabled, as
-    /// [`Self::display_path`] gives them, with their unique_id. A disabled
-    /// file can share its ID with an enabled one, which dbt allows.
-    disabled_files: BTreeMap<String, String>,
+    /// [`Self::display_path`] gives them, with their unique_ids. A file of
+    /// snapshots can also define enabled ones. A disabled node can share its
+    /// ID with an enabled one, which dbt allows.
+    disabled_files: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -361,7 +362,9 @@ impl<'a> GraphBuilder<'a> {
             SqlEnabled::Disabled => {
                 if !is_yaml_file(file) {
                     self.disabled_files
-                        .insert(self.display_path(file), data.unique_id.clone());
+                        .entry(self.display_path(file))
+                        .or_default()
+                        .insert(data.unique_id.clone());
                 }
                 self.disabled.insert(data.unique_id);
                 return None;
@@ -794,6 +797,8 @@ fn process_snapshot_files(
         .par_iter()
         .map(|path| {
             let content = read_file(path)?;
+            // The name in the configs' path: dbt drops only the last extension.
+            let file_name = path.file_stem().unwrap_or_default().to_string_lossy();
             let blocks = snapshot_blocks(&content).unwrap_or_else(|_| {
                 vec![SnapshotBlock {
                     name: file_stem_str(path),
@@ -806,7 +811,7 @@ fn process_snapshot_files(
                     let enabled = evaluator.evaluate(
                         NodeType::Snapshot,
                         path,
-                        &[&file_stem_str(path), &block.name],
+                        &[&file_name, &block.name],
                         [properties.get(&(NodeType::Snapshot, block.name.clone()))],
                     );
                     let extraction = extract_resource_dependencies(
@@ -1462,7 +1467,7 @@ pub struct GraphBuild {
     /// Sorted and deduplicated.
     project_gaps: Vec<ProjectGap>,
     /// See [`Self::disabled_files`].
-    disabled_files: BTreeMap<String, String>,
+    disabled_files: BTreeMap<String, BTreeSet<String>>,
     /// See [`Self::disabled_ids`].
     disabled_ids: BTreeSet<String>,
 }
@@ -1487,7 +1492,7 @@ impl GraphBuild {
 
     /// The files, other than YAML, of the nodes known to be disabled,
     /// relative to the project with `/` separators, with their IDs.
-    pub fn disabled_files(&self) -> &BTreeMap<String, String> {
+    pub fn disabled_files(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.disabled_files
     }
 

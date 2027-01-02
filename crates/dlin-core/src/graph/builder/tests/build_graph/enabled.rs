@@ -45,6 +45,17 @@ fn node<'a>(build: &'a GraphBuild, unique_id: &str) -> &'a NodeData {
         .unwrap_or_else(|| panic!("missing node {unique_id}"))
 }
 
+/// The disabled nodes of a file.
+fn disabled_in<'a>(build: &'a GraphBuild, path: &str) -> Vec<&'a str> {
+    build
+        .disabled_files()
+        .get(path)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect()
+}
+
 const A: (&str, &str) = ("models/a.sql", "select 1 as id");
 
 fn b(sql: &str) -> String {
@@ -57,13 +68,7 @@ fn a_model_disabled_in_sql_is_left_out_with_its_edges() {
     let (_tmp, build) = build_project("", &[A, ("models/b.sql", &b)]);
     assert_eq!(ids(&build), ["model.a"]);
     assert_eq!(build.graph().edge_count(), 0);
-    assert_eq!(
-        build
-            .disabled_files()
-            .get("models/b.sql")
-            .map(String::as_str),
-        Some("model.b")
-    );
+    assert_eq!(disabled_in(&build, "models/b.sql"), ["model.b"]);
 }
 
 #[test]
@@ -282,13 +287,7 @@ fn a_disabled_model_does_not_hide_an_enabled_one_of_the_same_name() {
         );
         assert_eq!(ids(&build), ["model.a", "model.b"], "{sql}");
         assert_eq!(build.graph().edge_count(), 1, "{sql}");
-        assert_eq!(
-            build
-                .disabled_files()
-                .get("models/old/b.sql")
-                .map(String::as_str),
-            Some("model.b")
-        );
+        assert_eq!(disabled_in(&build, "models/old/b.sql"), ["model.b"]);
     }
 }
 
@@ -493,10 +492,7 @@ fn a_ref_to_a_disabled_seed_or_snapshot_names_it() {
             [DependencyReason::DisabledRef { target, .. }] if target == disabled
         ));
     }
-    assert_eq!(
-        build.disabled_files().get("snapshots/f.sql").unwrap(),
-        "snapshot.snap"
-    );
+    assert_eq!(disabled_in(&build, "snapshots/f.sql"), ["snapshot.snap"]);
 
     // An enabled model of the same name is the target.
     let build = built(
@@ -863,4 +859,142 @@ fn a_semantic_model_of_a_disabled_model_says_so() {
             .iter()
             .any(|reason| reason.code() == "disabled_ref")
     );
+}
+
+#[test]
+fn a_file_records_each_disabled_snapshot_and_keeps_the_enabled_ones() {
+    let on = r#"{% snapshot on %}select * from {{ ref('a') }}{% endsnapshot %}"#;
+    let off = |name: &str| {
+        format!(
+            "{{% snapshot {name} %}}{{{{ config(enabled=false) }}}} select * from {{{{ ref('b') }}}}{{% endsnapshot %}}"
+        )
+    };
+    let (x, y) = (off("x"), off("y"));
+    for (sql, enabled, disabled) in [
+        (format!("{on}{x}"), vec!["snapshot.on"], vec!["snapshot.x"]),
+        (format!("{x}{on}"), vec!["snapshot.on"], vec!["snapshot.x"]),
+        (
+            format!("{y}{on}{x}"),
+            vec!["snapshot.on"],
+            vec!["snapshot.x", "snapshot.y"],
+        ),
+        (format!("{y}{x}"), vec![], vec!["snapshot.x", "snapshot.y"]),
+    ] {
+        let build = built("", &[("snapshots/f.sql", &sql)]);
+        assert_eq!(others(&build), enabled, "{sql}");
+        assert_eq!(disabled_in(&build, "snapshots/f.sql"), disabled, "{sql}");
+        // Nothing of a disabled block is in the graph.
+        assert_eq!(build.graph().edge_count(), enabled.len(), "{sql}");
+        assert_eq!(build.graph().node_count(), 1 + enabled.len(), "{sql}");
+    }
+}
+
+#[test]
+fn a_ref_to_another_package_is_not_a_ref_to_a_disabled_node_of_the_project() {
+    let semantic = r#"semantic_models:
+  - name: sm
+    model: ref('other', 'b')
+"#;
+    let build = built(
+        "",
+        &[
+            ("models/b.sql", "{{ config(enabled=false) }} select 1"),
+            ("models/local.sql", "select * from {{ ref('b') }}"),
+            ("models/own.sql", "select * from {{ ref('p', 'b') }}"),
+            ("models/other.sql", "select * from {{ ref('other', 'b') }}"),
+            ("tests/other.sql", "select * from {{ ref('other', 'b') }}"),
+            ("models/e.yml", &exposure(r#"["ref('other', 'b')"]"#, "")),
+            ("models/s.yml", semantic),
+        ],
+    );
+    for (id, codes) in [
+        ("model.local", vec!["disabled_ref"]),
+        ("model.own", vec!["disabled_ref"]),
+        ("model.other", vec!["unsupported_ref_package"]),
+        ("test.other", vec!["unsupported_ref_package"]),
+        ("exposure.dash", vec!["unsupported_ref_package"]),
+        ("semantic_model.sm", vec!["not_assessed"]),
+    ] {
+        let found: Vec<_> = node(&build, id)
+            .dependency_analysis
+            .unresolved()
+            .iter()
+            .map(|reason| reason.code())
+            .collect();
+        assert_eq!(found, codes, "{id}");
+    }
+}
+
+#[test]
+fn configs_apply_below_custom_and_nested_resource_paths() {
+    let yaml = r#"sources:
+  - name: raw
+    tables: [name: t]
+"#;
+    let exposure = exposure(r#"["ref('a')"]"#, "");
+    let files = [
+        ("extra/mart/d/m1.sql", REF_A),
+        ("extra/mart/m2.sql", REF_A),
+        ("extra/mart/d/src.yml", yaml),
+        ("extra/mart/d/e.yml", &exposure),
+        ("data/csv/d/s1.csv", "id"),
+        ("data/csv/s2.csv", "id"),
+        ("adhoc/d/r1.sql", REF_A),
+        ("adhoc/r2.sql", REF_A),
+        ("qa/d/c1.sql", REF_A),
+        ("qa/c2.sql", REF_A),
+        (
+            "hist/d/f.sql",
+            r#"{% snapshot h1 %}select 1{% endsnapshot %}"#,
+        ),
+        (
+            "hist/g.sql",
+            r#"{% snapshot h2 %}select 1{% endsnapshot %}"#,
+        ),
+    ];
+    let mut project = String::from(
+        r#"model-paths: ["models", "extra/mart"]
+seed-paths: ["data/csv"]
+snapshot-paths: ["hist/"]
+analysis-paths: ["adhoc"]
+test-paths: ["qa"]
+"#,
+    );
+    for key in [
+        "models",
+        "seeds",
+        "snapshots",
+        "analyses",
+        "data_tests",
+        "sources",
+        "exposures",
+    ] {
+        project.push_str(&format!("{key}:\n  p:\n    d:\n      +enabled: false\n"));
+    }
+    assert_eq!(
+        others(&built(&project, &files)),
+        [
+            "analysis.r2",
+            "model.m2",
+            "seed.s2",
+            "snapshot.h2",
+            "test.c2"
+        ]
+    );
+}
+
+#[test]
+fn a_snapshot_config_path_keeps_the_sql_of_a_jinja_suffix() {
+    for (name, expected) in [("f", vec!["snapshot.h"]), ("f.sql", vec![])] {
+        let build = built(
+            &format!(
+                "flags:\n  allow_jinja_file_extensions: true\nsnapshots:\n  p:\n    {name}:\n      +enabled: false\n"
+            ),
+            &[(
+                "snapshots/f.sql.j2",
+                r#"{% snapshot h %}select 1{% endsnapshot %}"#,
+            )],
+        );
+        assert_eq!(others(&build), expected, "{name}");
+    }
 }
