@@ -1008,7 +1008,7 @@ fn process_exposures(gb: &mut GraphBuilder, exposures: &[(ExposureDefinition, Pa
             crate::warn!(
                 "exposure '{}' in {} is left out, as in dbt: {} {}.",
                 exposure.name,
-                yaml_path.display(),
+                gb.display_path(yaml_path),
                 target,
                 problem
             );
