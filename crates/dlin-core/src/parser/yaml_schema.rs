@@ -1,12 +1,77 @@
 use serde::Deserialize;
 
 /// A list that may be left empty, as in `seeds:` with nothing under it.
-fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+pub(super) fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// One string, or a list of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrList {
+    String(String),
+    List(Vec<String>),
+}
+
+/// A list of strings that may be written as one string, or left empty.
+pub(super) fn string_or_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(StringOrList::String(text)) => vec![text],
+        Some(StringOrList::List(list)) => list,
+    })
+}
+
+/// One string, or a list of strings, which is joined with commas.
+pub(super) fn joined_strings<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let strings = string_or_list(deserializer)?;
+    Ok((!strings.is_empty()).then(|| strings.join(", ")))
+}
+
+/// The tests of an entry, under the current name of the key or the former
+/// one.
+#[derive(Deserialize)]
+struct Tests {
+    data_tests: Option<Vec<TestDefinition>>,
+    tests: Option<Vec<TestDefinition>>,
+}
+
+impl Tests {
+    /// dbt rejects an entry with both keys.
+    fn into_list<E: serde::de::Error>(self) -> Result<Vec<TestDefinition>, E> {
+        match (self.data_tests, self.tests) {
+            (Some(_), Some(_)) => Err(E::custom("cannot have both `tests` and `data_tests`")),
+            (data_tests, tests) => Ok(data_tests.or(tests).unwrap_or_default()),
+        }
+    }
+}
+
+fn column_tests<'de, D>(deserializer: D) -> Result<Vec<TestDefinition>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Tests::deserialize(deserializer)?.into_list()
+}
+
+/// Like [`column_tests`], but an empty `tests:` list of a model counts as
+/// absent, as in dbt.
+fn model_tests<'de, D>(deserializer: D) -> Result<Vec<TestDefinition>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut tests = Tests::deserialize(deserializer)?;
+    tests.tests = tests.tests.filter(|tests| !tests.is_empty());
+    tests.into_list()
 }
 
 /// Top-level schema YAML file
@@ -78,7 +143,7 @@ pub struct SourceDefinition {
     pub description: Option<String>,
     #[serde(default)]
     pub config: Option<EnabledConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub tables: Vec<SourceTable>,
 }
 
@@ -90,7 +155,7 @@ pub struct SourceTable {
     /// Config of this table, over the source's.
     #[serde(default)]
     pub config: Option<EnabledConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub columns: Vec<ColumnDefinition>,
 }
 
@@ -99,7 +164,7 @@ pub struct ColumnDefinition {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default, alias = "data_tests")]
+    #[serde(flatten, deserialize_with = "column_tests")]
     pub tests: Vec<TestDefinition>,
 }
 
@@ -232,17 +297,17 @@ pub struct ModelDefinition {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub columns: Vec<ColumnDefinition>,
     #[serde(default)]
     pub config: Option<ModelConfig>,
     #[serde(default)]
     pub tags: Vec<String>,
     /// Model-level tests (not attached to a specific column)
-    #[serde(default, alias = "data_tests")]
+    #[serde(flatten, deserialize_with = "model_tests")]
     pub tests: Vec<TestDefinition>,
     /// Versioned model definitions (dbt v1.5+)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub versions: Vec<VersionSpec>,
     /// Latest version used when ref('name') is called without version= kwarg
     #[serde(default)]
@@ -280,7 +345,7 @@ impl ModelDefinition {
 pub struct ModelConfig {
     #[serde(default)]
     pub materialized: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_list")]
     pub tags: Vec<String>,
     /// As written: a boolean, or a string that may hold Jinja.
     #[serde(default)]
@@ -314,7 +379,7 @@ pub struct ExposureDefinition {
     pub url: Option<String>,
     #[serde(default)]
     pub maturity: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub config: Option<EnabledConfig>,
@@ -325,6 +390,7 @@ pub struct ExposureDefinition {
 #[derive(Debug, Deserialize, Clone)]
 pub struct ExposureOwner {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "joined_strings")]
     pub email: Option<String>,
 }
 
@@ -340,7 +406,7 @@ pub struct SemanticModelDefinition {
     #[serde(default)]
     pub model: Option<String>,
     /// Measure names defined by this semantic model (used to resolve metric edges)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub measures: Vec<MeasureDefinition>,
 }
 
@@ -455,7 +521,7 @@ pub struct SavedQueryDefinition {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct SavedQueryQueryParams {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub metrics: Vec<String>,
 }
 
@@ -485,6 +551,114 @@ models:
         let schema = parse_schema_file(yaml, None).unwrap();
         assert!(schema.seeds.is_empty() && schema.sources.is_empty());
         assert_eq!(schema.models[0].name, "orders");
+    }
+
+    #[test]
+    fn test_parse_empty_lists_of_entries() {
+        let yaml = r#"
+models:
+  - name: a
+    columns:
+    tests:
+    versions:
+  - name: b
+    data_tests:
+    columns:
+      - name: id
+        tests:
+      - name: id2
+        data_tests:
+sources:
+  - name: r
+    tables:
+  - name: s
+    tables:
+      - name: t
+        columns:
+exposures:
+  - name: e
+    depends_on:
+semantic_models:
+  - name: m
+    measures:
+saved_queries:
+  - name: q
+    query_params:
+      metrics:
+"#;
+        let schema = parse_schema_file(yaml, None).unwrap();
+        assert!(schema.models[0].columns.is_empty() && schema.models[0].versions.is_empty());
+        assert!(schema.models[0].tests.is_empty() && schema.models[1].tests.is_empty());
+        assert!(schema.models[1].columns.iter().all(|c| c.tests.is_empty()));
+        assert!(schema.sources[0].tables.is_empty());
+        assert!(schema.sources[1].tables[0].columns.is_empty());
+        assert!(schema.exposures[0].depends_on.is_empty());
+        assert!(schema.semantic_models[0].measures.is_empty());
+        let query = schema.saved_queries[0].query_params.as_ref().unwrap();
+        assert!(query.metrics.is_empty());
+    }
+
+    #[test]
+    fn test_parse_config_tags() {
+        let tags = |tags: &str| {
+            let yaml = format!("models: [{{name: a, config: {{tags: {tags}}}}}]");
+            parse_schema_file(&yaml, None).map(|mut schema| {
+                let model = schema.models.remove(0);
+                model.config.unwrap().tags
+            })
+        };
+        assert_eq!(tags("x").unwrap(), ["x"]);
+        assert_eq!(tags("[x, y]").unwrap(), ["x", "y"]);
+        assert!(tags("null").unwrap().is_empty());
+        // dbt rejects these.
+        for invalid in ["1", "true", "[1]", "[null]", "{a: b}"] {
+            assert!(tags(invalid).is_err(), "{invalid}");
+        }
+
+        let yaml = "models: [{name: a, versions: [{v: 1, config: {tags: x}}]}]";
+        let schema = parse_schema_file(yaml, None).unwrap();
+        let config = schema.models[0].versions[0].config.as_ref().unwrap();
+        assert_eq!(config.tags, ["x"]);
+    }
+
+    /// dbt rejects an entry with both names of the key, except that an empty
+    /// `tests:` list of a model counts as absent.
+    #[test]
+    fn test_parse_tests_and_data_tests_of_one_entry() {
+        let model = |tests: &str| {
+            parse_schema_file(&format!("models: [{{name: a, {tests}}}]"), None)
+                .map(|schema| schema.models[0].tests.len())
+        };
+        assert_eq!(model("tests: [], data_tests: [t]").unwrap(), 1);
+        assert_eq!(model("tests: null, data_tests: [t]").unwrap(), 1);
+        assert_eq!(model("tests: [t], data_tests: null").unwrap(), 1);
+        assert!(model("tests: [t], data_tests: []").is_err());
+
+        let column = |tests: &str| {
+            parse_schema_file(
+                &format!("models: [{{name: a, columns: [{{name: id, {tests}}}]}}]"),
+                None,
+            )
+            .map(|schema| schema.models[0].columns[0].tests.len())
+        };
+        assert_eq!(column("tests: [t], data_tests: null").unwrap(), 1);
+        assert!(column("tests: [], data_tests: [t]").is_err());
+        assert!(column("tests: [t], data_tests: [t]").is_err());
+    }
+
+    #[test]
+    fn test_parse_exposure_owner_emails() {
+        let email = |email: &str| {
+            let yaml = format!("exposures: [{{name: e, owner: {{name: x, email: {email}}}}}]");
+            let mut schema = parse_schema_file(&yaml, None).unwrap();
+            schema.exposures.remove(0).owner.unwrap().email
+        };
+        assert_eq!(email("a@example.com").as_deref(), Some("a@example.com"));
+        assert_eq!(
+            email("[a@example.com, b@example.com]").as_deref(),
+            Some("a@example.com, b@example.com")
+        );
+        assert_eq!(email("null"), None);
     }
 
     #[test]

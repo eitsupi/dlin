@@ -321,6 +321,20 @@ fn test_exposure_metadata_parsed() {
     assert_eq!(owner.email.as_deref(), Some("data@example.com"));
 }
 
+/// dbt writes the list of an owner with several addresses as it is.
+#[test]
+fn test_exposure_owner_with_several_emails() {
+    let exposure: ManifestExposure = serde_json::from_str(
+        r#"{"unique_id": "exposure.p.e", "name": "e",
+            "owner": {"name": "x", "email": ["a@example.com", "b@example.com"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        exposure.owner.unwrap().email.as_deref(),
+        Some("a@example.com, b@example.com")
+    );
+}
+
 #[test]
 fn test_exposure_metadata_from_fixture() {
     let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -25,7 +25,10 @@ pub(crate) enum PackageMacros {
 
 #[derive(Default, Deserialize)]
 struct Dependencies {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::parser::yaml_schema::null_as_empty"
+    )]
     packages: Vec<Package>,
 }
 

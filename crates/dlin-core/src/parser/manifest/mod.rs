@@ -218,6 +218,11 @@ pub struct ManifestExposure {
 #[derive(Debug, Deserialize)]
 pub struct ManifestExposureOwner {
     pub name: Option<String>,
+    /// dbt keeps the list of an owner with several addresses.
+    #[serde(
+        default,
+        deserialize_with = "crate::parser::yaml_schema::joined_strings"
+    )]
     pub email: Option<String>,
 }
 
