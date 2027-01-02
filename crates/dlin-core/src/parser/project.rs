@@ -227,6 +227,12 @@ impl DbtProject {
             super::yaml_from_str(&content, &project_file.display().to_string())
                 .context(format!("Failed to parse {}", project_file.display()))?;
 
+        // A setting left empty, as in `vars:` with nothing under it, has its
+        // default.
+        if let Some(settings) = raw_project.as_object_mut() {
+            settings.retain(|_, value| !value.is_null());
+        }
+
         let project_vars = raw_project
             .get("vars")
             .and_then(serde_json::Value::as_object)
@@ -834,6 +840,30 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn test_load_empty_settings_have_their_defaults() {
+        let keys = [
+            "packages-install-path",
+            "model-paths",
+            "seed-paths",
+            "snapshot-paths",
+            "test-paths",
+            "macro-paths",
+            "analysis-paths",
+            "vars",
+            "dispatch",
+            "flags",
+            "models",
+        ];
+        let settings: String = keys.map(|key| format!("{key}:\n")).concat();
+        let tmp = tempfile::tempdir().unwrap();
+        let load = |content: &str| {
+            std::fs::write(tmp.path().join("dbt_project.yml"), content).unwrap();
+            format!("{:?}", DbtProject::load(tmp.path()).unwrap())
+        };
+        assert_eq!(load(&format!("name: p\n{settings}")), load("name: p\n"));
     }
 
     #[test]

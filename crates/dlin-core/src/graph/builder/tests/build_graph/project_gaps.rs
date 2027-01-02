@@ -136,6 +136,29 @@ fn column_names_that_yaml_1_1_reads_as_booleans_are_strings() {
 }
 
 #[test]
+fn entries_with_empty_lists_or_a_single_tag_are_read() {
+    for entries in [
+        "models: [{name: a, config: {tags: x}}]",
+        "models:\n  - name: a\n    columns:\n    data_tests:",
+        "models:\n  - name: a\n    columns:\n      - name: id\n        data_tests:",
+        "sources:\n  - name: raw\n    tables:",
+    ] {
+        read_with_exposure(entries);
+    }
+}
+
+#[test]
+fn empty_package_files_are_not_gaps() {
+    let (_tmp, build) = build_project(&[
+        ("models/a.sql", b"select 1"),
+        ("packages.yml", b"packages:\n"),
+        ("dependencies.yml", b"packages:\n"),
+        ("package-lock.yml", b"packages:\n"),
+    ]);
+    assert!(build.project_gaps.is_empty(), "{:?}", build.project_gaps);
+}
+
+#[test]
 fn a_column_shared_by_many_aliases_is_read() {
     let aliases = "      - *pk\n".repeat(200);
     read_with_exposure(&format!(
