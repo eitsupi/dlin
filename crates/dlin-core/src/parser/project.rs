@@ -88,8 +88,14 @@ pub struct DbtProject {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProjectFlags {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "is_true")]
     pub allow_jinja_file_extensions: bool,
+}
+
+/// A flag that only the boolean `true` turns on. dbt reads any other value,
+/// such as the string `yes`, as false.
+fn is_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)? == true)
 }
 
 /// The entries of one `*-paths` setting, with whether they were written in
@@ -800,6 +806,34 @@ mod tests {
                 .resolve_paths(Path::new("/project"))
                 .allow_jinja_file_extensions
         );
+    }
+
+    #[test]
+    fn test_load_reads_plain_scalars_as_dbt_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let load = |content: &str| {
+            std::fs::write(tmp.path().join("dbt_project.yml"), content).unwrap();
+            DbtProject::load(tmp.path()).unwrap()
+        };
+        let project = load("name: no\nvars: {flag: off}\nmodels: {+enabled: yes}\n");
+        assert_eq!(project.name, "no");
+        assert_eq!(project.vars["flag"], "off");
+        assert_eq!(project.models["+enabled"], "yes");
+
+        for (value, expected) in [
+            ("true", true),
+            ("yes", false),
+            ("'true'", false),
+            ("null", false),
+        ] {
+            let project = load(&format!(
+                "name: p\nflags: {{allow_jinja_file_extensions: {value}}}\n"
+            ));
+            assert_eq!(
+                project.flags.allow_jinja_file_extensions, expected,
+                "{value}"
+            );
+        }
     }
 
     #[test]

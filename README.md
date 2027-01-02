@@ -99,7 +99,7 @@ When these limitations matter, use `--source manifest`.
 
 ### Disabled nodes
 
-dlin leaves out models and other nodes that dbt does not build. In SQL mode it evaluates the `enabled` config of each node as dbt Fusion does. The value starts as `true`, then the configs of `dbt_project.yml` for its kind apply from the project down to the node's directories and name, then its YAML config, then the `config()` calls in its SQL. A deeper level can enable a node that a higher one disables. `dbt_project.yml` is rendered with the vars of `vars.yml` only, as in dbt.
+dlin leaves out models and other nodes that dbt does not build. In SQL mode it evaluates the `enabled` config of each node as dbt Fusion does. The value starts as `true`, then the configs of `dbt_project.yml` for its kind apply from the project down to the node's directories and name, then its YAML config, then the `config()` calls in its SQL. A deeper level can enable a node that a higher one disables. In YAML, write `true` or `false`: as in dbt Fusion, `yes` and `on` are strings, which disable a node. `dbt_project.yml` is rendered with the vars of `vars.yml` only, as in dbt.
 
 | Kind | Key in `dbt_project.yml` | Path below the project | YAML and SQL configs |
 | --- | --- | --- | --- |

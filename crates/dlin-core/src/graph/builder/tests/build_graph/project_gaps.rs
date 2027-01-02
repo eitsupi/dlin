@@ -97,6 +97,52 @@ fn yaml_with_unexpected_structure_is_a_gap() {
     );
 }
 
+/// Build a project whose YAML file has `entries` before an exposure, and
+/// check that the whole file was read. Returns the IDs of the graph's nodes.
+fn read_with_exposure(entries: &str) -> Vec<String> {
+    let yaml = format!(
+        r#"{entries}
+exposures:
+  - name: dash
+    type: dashboard
+    owner: {{name: x}}
+    depends_on: ["ref('a')"]
+"#
+    );
+    let (_tmp, build) = build_project(&[
+        ("models/a.sql", b"select 1"),
+        ("models/schema.yml", yaml.as_bytes()),
+    ]);
+    assert!(build.project_gaps.is_empty(), "{entries}");
+    assert!(
+        has_edge(&build.graph, "model.a", "exposure.dash"),
+        "{entries}"
+    );
+    build
+        .graph
+        .node_indices()
+        .map(|idx| build.graph[idx].unique_id.clone())
+        .collect()
+}
+
+#[test]
+fn column_names_that_yaml_1_1_reads_as_booleans_are_strings() {
+    for name in ["n", "y", "no", "Yes", "ON", "off", "007"] {
+        let ids = read_with_exposure(&format!(
+            "models: [{{name: a, columns: [{{name: {name}, tests: [not_null]}}]}}]"
+        ));
+        assert!(ids.contains(&format!("test.not_null.a.{name}")), "{ids:?}");
+    }
+}
+
+#[test]
+fn a_column_shared_by_many_aliases_is_read() {
+    let aliases = "      - *pk\n".repeat(200);
+    read_with_exposure(&format!(
+        "models:\n  - name: a\n    columns:\n      - &pk {{name: id}}\n{aliases}"
+    ));
+}
+
 #[test]
 fn unparseable_macro_is_a_gap_and_valid_macros_are_still_expanded() {
     let (_tmp, build) = build_project(&[
